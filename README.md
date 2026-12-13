@@ -121,3 +121,21 @@ Channel-এর pin করা তালিকা আর backup থেকে ফ�
 ফাইলগুলো channel-এই থাকে, হারায় না।
 
 **Developer:** Mujahid · Telegram: [@Mrobidrive_bot](https://t.me/Mrobidrive_bot)
+
+## v2.2 — iPhone-এ sync ঠিক করা
+
+- App এখন প্রতিবার খুললেই নতুন version আছে কিনা নিজে check করে;
+  নতুন version এলে ওপরে **"নতুন version এসেছে"** লেখা আসবে, tap করলেই update।
+  Settings-এর **About**-এ version নম্বর দেখা যায় (v2.2 কিনা মিলিয়ে নিন)।
+- **খেয়াল করুন:** Safari-তে token বসালে home screen-এর app-এ সেটা থাকে না।
+  যেই app ব্যবহার করবেন (home screen-এর icon), সেখানেই token বসাতে হবে।
+  Settings-এ লেখা থাকবে এই device/app-এ connect আছে কিনা।
+- "Channel খুঁজুন" না পেলে: Telegram শুধু শেষ ২৪ ঘণ্টার খবর রাখে —
+  channel-এ এখনই নতুন করে **test** লিখে message পাঠিয়ে আবার চাপুন।
+  Channel পাওয়া গেলে app নিজে থেকেই সেটা বেছে নেবে।
+- তালিকা নামানোর দুটো পথ রাখা হয়েছে: pin করা sync file, আর তার
+  backup হিসেবে channel-এর message-এ রাখা তালিকা — একটা পথ বন্ধ
+  থাকলেও অন্যটা দিয়ে আগের ফাইল ফিরে আসবে।
+- Sync না হলে Settings-এর **"Sync-এর খবর"** অংশটা screenshot পাঠান
+  বা **copy** করে পাঠান — ওখানেই বোঝা যাবে কোথায় আটকাচ্ছে
+  (token আছে কিনা, কোন channel, pin করা file পাওয়া গেছে কিনা)।

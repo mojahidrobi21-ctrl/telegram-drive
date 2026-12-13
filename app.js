@@ -10,7 +10,8 @@ const LS_SETTINGS = 'td_settings_v1';
 const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
-const APP_VERSION = '2.1';
+const LS_DIAG = 'td_diag_v1';
+const APP_VERSION = '2.2';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -30,10 +31,21 @@ const BUILTIN = [
   { id: 'documents', name: 'Documents', cls: 'documents', icon: '▤' },
 ];
 
-let settings = loadJSON(LS_SETTINGS, { token: '', chatId: '', chatTitle: '' });
+let settings = { token:'', chatId:'', chatTitle:'', botUsername:'', chatType:'',
+  ...loadJSON(LS_SETTINGS, {}) };
 let index = loadCachedIndex();  // last known index, rendered instantly
 let syncState = 'idle';         // idle | syncing | ok | error
 let syncError = '';
+let diag = loadJSON(LS_DIAG, {}); // last sync diagnostic (never contains token)
+function saveDiag(patch) {
+  diag = { ...diag, ...patch, version: APP_VERSION, at: Date.now() };
+  try { localStorage.setItem(LS_DIAG, JSON.stringify(diag)); } catch {}
+}
+function isStandalone() {
+  return !!(window.navigator.standalone ||
+    (window.matchMedia && matchMedia('(display-mode: standalone)').matches) ||
+    nativeBridge());
+}
 let lastSyncAt = 0;
 let indexMsgId = Number(localStorage.getItem(LS_INDEX_MSG) || 0) || null;
 let view = 'home';              // home | folders | fav | settings
@@ -237,28 +249,128 @@ async function tgFileUrl(fileId) {
    Drive index pinned. Any read/network failure THROWS — callers must
    never treat a failed read as "empty drive" (that clobbered data). */
 async function downloadIndexDoc(fileId) {
-  const f = await tg('getFile', { file_id: fileId }, 90000);
-  const url = `https://api.telegram.org/file/bot${settings.token}/${f.file_path}`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 120000);
-  let res;
-  try { res = await fetch(url, { signal: ctrl.signal }); }
-  catch { throw new Error('Internet খুব ধীর, তালিকা নামানো যায়নি। আবার চেষ্টা করুন।'); }
-  finally { clearTimeout(timer); }
-  if (!res.ok) throw new Error('Sync file নামানো যাচ্ছে না। আবার চেষ্টা করুন।');
-  const data = await res.json().catch(() => null);
-  const idx = normalizeIndex(data);
-  if (!idx) throw new Error('Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const f = await tg('getFile', { file_id: fileId }, 90000);
+      const url = `https://api.telegram.org/file/bot${settings.token}/${f.file_path}`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 120000);
+      let res;
+      try { res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' }); }
+      catch { throw new Error('Internet খুব ধীর, তালিকা নামানো যায়নি। আবার চেষ্টা করুন।'); }
+      finally { clearTimeout(timer); }
+      if (!res.ok) throw new Error('Sync file নামানো যাচ্ছে না (HTTP ' + res.status + ')। আবার চেষ্টা করুন।');
+      const data = await res.json().catch(() => null);
+      const idx = normalizeIndex(data);
+      if (!idx) throw new Error('Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
+      return idx;
+    } catch (e) { lastErr = e; if (attempt === 0) await sleep(1500); }
+  }
+  throw lastErr;
+}
+/* ---- Text-chunk index fallback ----
+   The pinned index DOCUMENT stays the primary transport (old apps keep
+   working). But some browser/WebView contexts cannot fetch the
+   /file/ download, so v2.2 also stores the same index as base64 text
+   chunks in channel messages; their ids ride in the pinned document's
+   caption as a small manifest: TDIDX2 <updatedAt> <hash> <id,id,...>.
+   Reading chunks uses only Bot API methods (forwardMessage), which
+   work from any origin. Writing reuses/edits the same chunk messages. */
+function idxHash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+function b64encodeUtf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192)
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(bin);
+}
+function b64decodeUtf8(b64) {
+  const bin = atob(b64.replace(/\s/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+function parseIndexManifest(caption) {
+  const m = String(caption || '').match(/TDIDX2\s+(\d+)\s+(\S+)\s+([0-9,]+)/);
+  if (!m) return null;
+  return { updatedAt: Number(m[1]), hash: m[2],
+    chunkIds: m[3].split(',').map(Number).filter(Boolean) };
+}
+async function readIndexTextChunks(manifest) {
+  const parts = [];
+  for (const cid of manifest.chunkIds) {
+    const fwd = await tg('forwardMessage',
+      { chat_id: settings.chatId, from_chat_id: settings.chatId, message_id: cid }, 60000, () => {});
+    const text = fwd.text || '';
+    tg('deleteMessage', { chat_id: settings.chatId, message_id: fwd.message_id }, 30000, () => {}).catch(() => {});
+    const nl = text.indexOf('\n');
+    if (!text.startsWith('TDIDX1') || nl < 0) throw new Error('Sync-এর backup অংশ পড়া যায়নি।');
+    parts.push(text.slice(nl + 1));
+    await sleep(400);
+  }
+  const json = b64decodeUtf8(parts.join(''));
+  if (idxHash(json) !== manifest.hash) throw new Error('Sync-এর backup অংশ মিলছে না।');
+  const idx = normalizeIndex(JSON.parse(json));
+  if (!idx) throw new Error('Sync-এর backup অংশ পড়া যায়নি।');
   return idx;
+}
+/* Write/refresh text chunks for `json`; returns manifest string or null.
+   Best-effort: failure never blocks the document index write. */
+async function writeIndexTextChunks(json, oldManifest) {
+  try {
+    const b64 = b64encodeUtf8(json);
+    const CH = 3000;
+    const chunks = [];
+    for (let i = 0; i < b64.length; i += CH) chunks.push(b64.slice(i, i + CH));
+    if (chunks.length > 80) return null; // huge index: document only
+    const oldIds = (oldManifest && oldManifest.chunkIds) || [];
+    const ids = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const text = `TDIDX1 ${i + 1}/${chunks.length}\n${chunks[i]}`;
+      if (oldIds[i]) {
+        try {
+          await tg('editMessageText', { chat_id: settings.chatId, message_id: oldIds[i], text }, 60000, () => {});
+          ids.push(oldIds[i]); await sleep(400); continue;
+        } catch (e) { if (/not modified/i.test(e.message)) { ids.push(oldIds[i]); continue; } }
+      }
+      const msg = await tg('sendMessage', { chat_id: settings.chatId, text, disable_notification: true }, 60000, () => {});
+      ids.push(msg.message_id);
+      await sleep(600);
+    }
+    for (const extra of oldIds.slice(chunks.length))
+      tg('deleteMessage', { chat_id: settings.chatId, message_id: extra }, 30000, () => {}).catch(() => {});
+    return { updatedAt: index.updatedAt, hash: idxHash(json), chunkIds: ids };
+  } catch { return null; }
 }
 async function fetchRemoteIndex() {
   const chat = await tg('getChat', { chat_id: settings.chatId }, 90000);
+  saveDiag({ chatTitle: chat.title || settings.chatTitle || '', chatType: chat.type });
   const pinned = chat.pinned_message;
-  if (!pinned || !pinned.document) return { state: 'none', chatType: chat.type };
-  if (pinned.document.file_name !== INDEX_NAME)
-    return { state: 'none', unknownPin: true, chatType: chat.type };
-  const idx = await downloadIndexDoc(pinned.document.file_id);
-  return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type };
+  const isIndexDoc = pinned && pinned.document &&
+    (pinned.document.file_name === INDEX_NAME ||
+     /telegram-drive-index/i.test(pinned.document.file_name || '') ||
+     /Telegram Drive sync file/.test(pinned.caption || ''));
+  if (!isIndexDoc) {
+    saveDiag({ pinnedFound: false });
+    return { state: 'none', unknownPin: !!pinned, chatType: chat.type };
+  }
+  saveDiag({ pinnedFound: true });
+  const manifest = parseIndexManifest(pinned.caption);
+  try {
+    const idx = await downloadIndexDoc(pinned.document.file_id);
+    saveDiag({ indexVia: 'document', pinnedFiles: idx.files.length });
+    return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type, manifest };
+  } catch (docErr) {
+    if (!manifest) throw docErr;
+    const idx = await readIndexTextChunks(manifest); // Bot-API-only fallback
+    saveDiag({ indexVia: 'text-chunks', pinnedFiles: idx.files.length });
+    return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type, manifest };
+  }
 }
 function mergeIndex(local, remote) {
   if (!remote) return local;
@@ -295,7 +407,8 @@ async function syncFromChannel(silent) {
         await pushIndex();
       }
       cacheIndex();
-      syncState = 'ok'; lastSyncAt = Date.now(); render();
+      syncState = 'ok'; lastSyncAt = Date.now();
+      saveDiag({ syncOk: true, fileCount: index.files.length, lastError: '' }); render();
       if (!silent) toast(remote.state === 'found'
         ? 'সব device-এর ফাইল sync হয়ে গেছে ✓'
         : 'এখনো কোনো sync file নেই — প্রথম upload-এর পর তৈরি হবে।');
@@ -303,6 +416,7 @@ async function syncFromChannel(silent) {
     } catch (e) { lastErr = e; }
   }
   syncState = 'error'; syncError = lastErr ? lastErr.message : '';
+  saveDiag({ syncOk: false, lastError: syncError, fileCount: index.files.length });
   render();
   throw lastErr || new Error('Sync হয়নি। আবার চেষ্টা করুন।');
 }
@@ -333,9 +447,13 @@ async function pushIndex() {
   const droppedBackups = allBackups.slice(0, Math.max(0, allBackups.length - 5));
   index.backupMsgIds = allBackups.slice(-5);
   index.updatedAt = Date.now();
-  const blob = new Blob([JSON.stringify(index)], { type: 'application/json' });
+  const json = JSON.stringify(index);
+  const manifest = await writeIndexTextChunks(json, remote.manifest || null);
+  const caption = '📁 Telegram Drive sync file — এটা delete করবেন না, এতেই সব folder-এর তালিকা থাকে।' +
+    (manifest ? `\nTDIDX2 ${manifest.updatedAt} ${manifest.hash} ${manifest.chunkIds.join(',')}` : '');
+  const blob = new Blob([json], { type: 'application/json' });
   const msg = await tgUpload('sendDocument',
-    { chat_id: settings.chatId, caption: '📁 Telegram Drive sync file — এটা delete করবেন না, এতেই সব folder-এর তালিকা থাকে।' },
+    { chat_id: settings.chatId, caption },
     'document', blob, INDEX_NAME, null,
     (s) => { if (s > 0) setStatus(`Telegram একটু অপেক্ষা করতে বলছে… ${s} সেকেন্ড (sync file)`); });
   indexMsgId = msg.message_id;
@@ -552,8 +670,12 @@ function renderSettings(v) {
   <div class="card">
     <h3>${connected ? '✅ Connected' : 'Telegram connect করুন'}</h3>
     <p>${connected
-      ? `Channel: <b>${esc(settings.chatTitle || settings.chatId)}</b><br>এই device থেকে upload করলে সব device-এই দেখা যাবে।`
-      : 'একবার connect করলেই হবে। প্রতিটা device-এ (Android / iPhone) আলাদা করে একবার করে বসাতে হবে।'}</p>
+      ? `এই device/app-এ connect আছে ✓<br>Bot: <b>@${esc(settings.botUsername || '—')}</b> • ` +
+        `Channel: <b>${esc(settings.chatTitle || settings.chatId)}</b>` +
+        `${settings.chatType && settings.chatType !== 'channel' ? ' <b>(⚠ এটা channel না!)</b>' : ''}<br>` +
+        'এই device থেকে upload করলে সব device-এই দেখা যাবে।'
+      : '⚠ <b>এই device/app-এ এখনো connect করা হয়নি।</b> Safari-তে token বসালে home screen-এর ' +
+        'app-এ সেটা থাকে না — যেই app ব্যবহার করবেন, সেখানেই একবার বসাতে হবে।'}</p>
     <ol>
       <li>Telegram-এ <b>@BotFather</b> থেকে bot বানান, token copy করুন</li>
       <li>একটা <b>private channel</b> বানিয়ে bot-কে <b>admin</b> করুন (Manage Messages চালু)</li>
@@ -577,6 +699,22 @@ function renderSettings(v) {
     ফিরে আসার কথা। তবুও না এলে এই বাটনে tap করুন — channel-এর তালিকা
     আর backup থেকে ফাইলগুলো ফিরিয়ে আনা হবে।</p>
     <button class="btn" id="recoverBtn">↩ আগের ফাইল ফিরিয়ে আনুন</button>
+  </div>
+  <div class="card">
+    <h3>Sync-এর খবর (সমস্যা হলে এইটা দেখান)</h3>
+    <p style="line-height:1.9">
+    App version: <b>v${APP_VERSION}</b> • ${isStandalone() ? 'Home screen app' : 'Browser tab'}<br>
+    Token এই device-এ save আছে: <b>${settings.token ? 'হ্যাঁ ✓' : 'না ✗'}</b><br>
+    Bot: <b>@${esc(settings.botUsername || diag.botUsername || 'জানা নেই')}</b><br>
+    Channel: <b>${esc(settings.chatTitle || diag.chatTitle || 'জানা নেই')}</b>
+      (${esc(settings.chatType || diag.chatType || '?')})<br>
+    Pin করা sync file: <b>${diag.pinnedFound === true ? 'পাওয়া গেছে ✓'
+      : diag.pinnedFound === false ? 'পাওয়া যায়নি ✗' : 'এখনো check হয়নি'}</b><br>
+    এখন ফাইল: <b>${index.files.length}টা</b><br>
+    শেষ sync: <b>${diag.syncOk === true ? 'সফল ✓' : diag.syncOk === false ? 'হয়নি ✗' : 'এখনো হয়নি'}</b>
+    ${diag.lastError ? `<br>সমস্যা: <b>${esc(diag.lastError)}</b>` : ''}</p>
+    <button class="btn secondary" id="diagCopy">📋 এই খবর copy করুন</button>
+    <button class="btn secondary" id="updateBtn">🔄 নতুন version আছে কিনা দেখুন</button>
   </div>
   <div class="card">
     <h3>Theme</h3>
@@ -608,6 +746,23 @@ function renderSettings(v) {
     যেখান থেকেই connect করুন, আগের সব ফাইল একই folder-এ ফিরে আসবে।</p>
   </div>`;
   $('#themeToggle').onclick = toggleTheme;
+  const dc = $('#diagCopy'); if (dc) dc.onclick = async () => {
+    const text = ['Telegram Drive v' + APP_VERSION,
+      'জায়গা: ' + (isStandalone() ? 'Home screen app' : 'Browser tab'),
+      'Token save আছে: ' + (settings.token ? 'হ্যাঁ' : 'না'),
+      'Bot: @' + (settings.botUsername || diag.botUsername || 'জানা নেই'),
+      'Channel: ' + (settings.chatTitle || diag.chatTitle || 'জানা নেই') +
+        ' (' + (settings.chatType || diag.chatType || '?') + ')',
+      'Pin করা sync file: ' + (diag.pinnedFound === true ? 'পাওয়া গেছে'
+        : diag.pinnedFound === false ? 'পাওয়া যায়নি' : 'check হয়নি'),
+      'তালিকা এসেছে: ' + (diag.indexVia || '—'),
+      'ফাইল: ' + index.files.length + 'টা',
+      'শেষ sync: ' + (diag.syncOk === true ? 'সফল' : diag.syncOk === false ? 'হয়নি' : 'হয়নি এখনো'),
+      diag.lastError ? 'সমস্যা: ' + diag.lastError : ''].filter(Boolean).join('\n');
+    try { await navigator.clipboard.writeText(text); toast('Copy হয়েছে — chat-এ paste করে পাঠান।'); }
+    catch { toast(text, 9000); }
+  };
+  const ub = $('#updateBtn'); if (ub) ub.onclick = () => checkForUpdate(true);
   const rb = $('#recoverBtn'); if (rb) rb.onclick = recoverFiles;
   $('#detectBtn').onclick = detectChannels;
   $('#testBtn').onclick = testConnection;
@@ -632,14 +787,17 @@ async function detectChannels() {
     }
     const list = $('#detectList');
     if (!chats.size) {
-      setStatus('কোনো channel পাওয়া যায়নি। Channel-এ "test" লিখে message পাঠিয়ে আবার চেষ্টা করুন।', true);
+      setStatus('কোনো channel পাওয়া যায়নি। Telegram শুধু শেষ ২৪ ঘণ্টার খবর রাখে — ' +
+        'channel-এ এখনই নতুন করে "test" লিখে message পাঠান, তারপর আবার "Channel খুঁজুন" চাপুন।', true);
       return;
     }
     setStatus('');
     const typeLabel = (t) => t === 'channel' ? 'Channel ✓'
       : t === 'private' ? '⚠ এটা আপনার নিজের chat, channel না'
       : t === 'group' || t === 'supergroup' ? 'Group' : t;
-    list.innerHTML = [...chats.values()].map(c =>
+    const sorted = [...chats.values()].sort((a, b) =>
+      (b.type === 'channel') - (a.type === 'channel'));
+    list.innerHTML = sorted.map(c =>
       `<button class="pick" data-chat="${c.id}" data-type="${esc(c.type)}" data-title="${esc(c.title || c.first_name || c.id)}">
         ✈ <span>${esc(c.title || c.first_name || c.id)}<small>${esc(typeLabel(c.type))} • ID: ${c.id}</small></span></button>`).join('');
     list.querySelectorAll('[data-chat]').forEach(el => el.onclick = () => {
@@ -651,6 +809,14 @@ async function detectChannels() {
         toast('সতর্কতা: এটা channel না, আপনার নিজের chat। ফাইল channel-এ রাখতে চাইলে channel-টা বেছে নিন, নাহলে আগের ফাইল দেখা যাবে না।', 7000);
       else toast('Channel বেছে নেওয়া হয়েছে — এখন Save করুন।');
     });
+    // Steer a fresh device straight to the right channel.
+    const channels = sorted.filter(c => c.type === 'channel');
+    const target = channels.find(c => /mrdrive storage/i.test(c.title || '')) ||
+      (channels.length === 1 ? channels[0] : null);
+    if (target) {
+      const el = list.querySelector(`[data-chat="${target.id}"]`);
+      if (el) el.click();
+    }
   } catch (e) { setStatus(e.message, true); }
 }
 async function testConnection() {
@@ -662,6 +828,7 @@ async function testConnection() {
     const [me, chat] = await Promise.all([
       tg('getMe', {}), tg('getChat', { chat_id: form.chatId })]);
     settings.chatTitle = chat.title || settings.chatTitle;
+    settings.botUsername = me.username || ''; settings.chatType = chat.type;
     if (chat.type === 'private')
       setStatus('সতর্কতা: এটা channel না, আপনার নিজের chat। আগের ফাইল channel-এ থাকলে এখানে দেখা যাবে না। Channel বেছে নেওয়াই ভালো।', true);
     await tg('sendMessage', { chat_id: form.chatId,
@@ -678,6 +845,17 @@ async function saveSettings() {
     localStorage.removeItem(LS_INDEX_MSG);
   }
   settings = { ...settings, ...form };
+  // Verify bot + chat and remember who/where we connected (for the
+  // Settings status card + diagnostics). Failure here doesn't block
+  // saving — sync below reports the real error in Bengali.
+  try {
+    const [me, chat] = await Promise.all([
+      tg('getMe', {}, 60000, () => {}), tg('getChat', { chat_id: form.chatId }, 60000, () => {})]);
+    settings.botUsername = me.username || '';
+    settings.chatType = chat.type;
+    if (chat.title) settings.chatTitle = chat.title;
+    saveDiag({ botUsername: settings.botUsername, chatTitle: settings.chatTitle, chatType: chat.type });
+  } catch {}
   localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
   mirrorCredentials();
   setStatus('Save হয়েছে। আগের ফাইলের তালিকা sync করছি…');
@@ -1337,8 +1515,44 @@ if (settings.token && settings.chatId) {
     .then(() => { checkInterruptedQueue(); })
     .catch(() => { checkInterruptedQueue(); });
 }
+/* Service worker: network-first shell (see sw.js) + active update
+   checks, so an iOS home-screen app never stays stuck on an old
+   version. When a new worker takes over, show a Bengali banner. */
+let swReg = null, updateReloading = false;
+function showUpdateBanner() {
+  const b = $('#updateBanner');
+  if (!b) return;
+  b.classList.remove('hidden');
+  b.onclick = () => location.reload();
+}
+async function checkForUpdate(manual) {
+  if (!swReg) { if (manual) toast('এই app-এ update check লাগে না (সবসময় নতুন)।'); return; }
+  try {
+    await swReg.update();
+    if (manual && !swReg.installing && !swReg.waiting)
+      toast('আপনি সবচেয়ে নতুন version-ই ব্যবহার করছেন ✓ (v' + APP_VERSION + ')');
+  } catch { if (manual) toast('Update check হয়নি — internet দেখে আবার চেষ্টা করুন।', 5000); }
+}
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').then((reg) => {
+    swReg = reg;
+    reg.update().catch(() => {});
+    reg.addEventListener('updatefound', () => {
+      const nw = reg.installing;
+      if (!nw) return;
+      nw.addEventListener('statechange', () => {
+        if (nw.state === 'installed' && navigator.serviceWorker.controller)
+          showUpdateBanner();
+      });
+    });
+  }).catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (hadController && !updateReloading) { updateReloading = true; showUpdateBanner(); }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkForUpdate(false);
+  });
   navigator.serviceWorker.addEventListener('message', (e) => {
     if (e.data && e.data.type === 'td-sync-queue' && uploadQueue.some(j => j.state === 'waiting'))
       runQueue();
