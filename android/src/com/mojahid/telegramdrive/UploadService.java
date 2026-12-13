@@ -49,10 +49,12 @@ public class UploadService extends Service {
     public static final String ACTION_UPDATE = "com.mojahid.telegramdrive.UPDATE_PROGRESS";
     public static final String ACTION_STOP = "com.mojahid.telegramdrive.STOP_KEEPALIVE";
     public static final String ACTION_DOWNLOAD = "com.mojahid.telegramdrive.DOWNLOAD_PARTS";
+    public static final String ACTION_APP_UPDATE = "com.mojahid.telegramdrive.APP_UPDATE";
 
     private static final String CHANNEL_ID = "telegram_drive_uploads";
     private static final int NOTIF_UPLOAD = 1;
     private static final int NOTIF_DOWNLOAD = 2;
+    private static final int NOTIF_UPDATE = 3;
 
     private PowerManager.WakeLock wakeLock;
     private boolean keepAliveActive = false;
@@ -104,6 +106,14 @@ public class UploadService extends Service {
             acquireWakeLock();
             startForeground(NOTIF_DOWNLOAD, downloadNotification(name, 0, "Download শুরু হচ্ছে…"));
             new Thread(() -> downloadParts(name, mime, partsJson)).start();
+        } else if (ACTION_APP_UPDATE.equals(action)) {
+            final String url = intent.getStringExtra("url");
+            final String versionName = intent.getStringExtra("versionName");
+            downloadActive = true;
+            acquireWakeLock();
+            startForeground(NOTIF_UPDATE, downloadNotification(
+                    "Telegram Drive update", 0, "নতুন version download হচ্ছে…"));
+            new Thread(() -> downloadAppUpdate(url, versionName)).start();
         }
         return START_STICKY;
     }
@@ -256,6 +266,126 @@ public class UploadService extends Service {
         File dir = new File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "TelegramDrive");
         if (!dir.exists()) dir.mkdirs();
         return new FileOutputStream(new File(dir, name));
+    }
+
+    /* ---------- In-app update: download APK + system installer ---------- */
+
+    /**
+     * The APK is hosted as base64 TEXT (TelegramDrive.apk.b64) on GitHub
+     * Pages, because the GitHub connector used to publish this project
+     * can only push text files and cannot create releases/upload assets.
+     * Decoding here is transparent to the user: tap Update, the APK
+     * downloads with a progress notification, then Android's installer
+     * opens and he taps Install once (silent update is impossible for
+     * sideloaded apps — Android security).
+     */
+    private void downloadAppUpdate(String urlText, String versionName) {
+        String title = "Telegram Drive" + (versionName != null && !versionName.isEmpty()
+                ? " v" + versionName : "") + " update";
+        try {
+            URL url = new URL(urlText);
+            if (!"https".equals(url.getProtocol())
+                    || !url.getHost().endsWith(".github.io")) {
+                throw new Exception("Update-এর ঠিকানা ঠিক নেই।");
+            }
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(120000);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                conn.disconnect();
+                throw new Exception("Update download হয়নি (HTTP " + code + ")।");
+            }
+            long total = conn.getContentLengthLong();
+            File apk = UpdateFileProvider.updateApkFile(this);
+            File dir = apk.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            boolean base64 = urlText.endsWith(".b64");
+            long read = 0;
+            int lastPct = -1;
+            try (InputStream raw = conn.getInputStream();
+                 InputStream in = base64
+                         ? new android.util.Base64InputStream(raw, android.util.Base64.DEFAULT)
+                         : raw;
+                 FileOutputStream out = new FileOutputStream(apk)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    read += n;
+                    // Base64 text is ~4/3 the APK size; progress is
+                    // approximate but monotonic.
+                    long denom = base64 && total > 0 ? total * 3 / 4 : total;
+                    int pct = denom > 0 ? (int) Math.min(99, read * 100 / denom) : 0;
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        notify(NOTIF_UPDATE, downloadNotification(title, pct,
+                                "নতুন version download হচ্ছে… " + pct + "%"));
+                    }
+                }
+            } finally {
+                conn.disconnect();
+            }
+            // Sanity: an APK is a ZIP — must start with "PK".
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(apk)) {
+                if (fis.read() != 'P' || fis.read() != 'K') {
+                    throw new Exception("Download করা ফাইলটা ঠিক নেই। আবার চেষ্টা করুন।");
+                }
+            }
+            notify(NOTIF_UPDATE, downloadNotification(title, 100,
+                    "Download শেষ ✓ এখন Install চাপুন।"));
+            launchInstaller(title);
+        } catch (Exception e) {
+            finalNotification(title, "Update হয়নি: " + e.getMessage()
+                    + " Internet দেখে আবার Update চাপুন।");
+        } finally {
+            downloadActive = false;
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(NOTIF_UPDATE);
+            maybeStop();
+        }
+    }
+
+    private void launchInstaller(String title) {
+        if (Build.VERSION.SDK_INT >= 26
+                && !getPackageManager().canRequestPackageInstalls()) {
+            // Permission not granted yet: send him to the exact settings
+            // page; the downloaded APK stays in cache and tapping Update
+            // again after allowing will go straight to Install.
+            finalNotification(title,
+                    "Install-এর অনুমতি লাগবে: Settings-এ Telegram Drive-এর "
+                    + "\"Install unknown apps\" চালু করে আবার Update চাপুন।");
+            try {
+                Intent i = new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception ignored) { }
+            return;
+        }
+        Intent install = new Intent(Intent.ACTION_VIEW);
+        install.setDataAndType(UpdateFileProvider.updateApkUri(),
+                "application/vnd.android.package-archive");
+        install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(install);
+        } catch (Exception e) {
+            // Fallback: notification tap opens the installer.
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            Notification n = baseBuilder()
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle(title)
+                    .setContentText("Download শেষ ✓ এখানে tap করে Install করুন।")
+                    .setContentIntent(PendingIntent.getActivity(this, 7, install, flags))
+                    .setOngoing(false)
+                    .setProgress(0, 0, false)
+                    .build();
+            notify(NOTIF_UPDATE + 10, n);
+        }
     }
 
     /** getFile with Telegram 429 retry_after handling. */

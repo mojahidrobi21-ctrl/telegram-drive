@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.mojahid.telegramdrive"
-    android:versionCode="8"
-    android:versionName="2.6">
+    android:versionCode="9"
+    android:versionName="2.7">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- In-app update: download the new APK and hand it to the system
+         installer. Android still asks the user to tap Install once;
+         silent updates are not possible for sideloaded apps. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="Telegram Drive"
@@ -34,6 +38,11 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="com.mojahid.telegramdrive.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <service
             android:name=".UploadService"
             android:exported="false"

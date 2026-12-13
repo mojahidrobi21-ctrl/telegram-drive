@@ -12,7 +12,17 @@ const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
 const LS_DIAG = 'td_diag_v1';
 const LS_THUMB_CACHE = 'td_thumb_cache_v1'; // fileId -> {path, at} for thumbnails
-const APP_VERSION = '2.6';
+const APP_VERSION = '2.7';
+const APP_VERSION_CODE = 9; // must match AndroidManifest versionCode
+/* v2.7: in-app update for the Android APK. version.json + the APK
+   (as base64 text, TelegramDrive.apk.b64) live on GitHub Pages — the
+   connector that publishes this repo can only push text files and
+   cannot create GitHub releases, so base64 text is the hosting path.
+   The app checks on open; tapping Update downloads natively and opens
+   Android's installer (one Install tap — silent update is impossible
+   for sideloaded apps). iOS PWA keeps the service-worker banner. */
+const UPDATE_JSON_URL =
+  'https://mojahidrobi21-ctrl.github.io/telegram-drive/version.json';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -1195,7 +1205,7 @@ function renderSettings(v) {
     ${diag.lastStep ? `<br>কোন ধাপে আটকেছে: <b>${esc(STEP_LABEL[diag.lastStep] || diag.lastStep)}</b>` : ''}
     ${diag.lastRawError ? `<br>আসল error: <b>${esc(diag.lastRawError)}</b>` : ''}</p>
     <button class="btn secondary" id="diagCopy">📋 এই খবর copy করুন</button>
-    <button class="btn secondary" id="updateBtn">🔄 নতুন version আছে কিনা দেখুন</button>
+    <button class="btn secondary" id="updateBtn">🔄 App update আছে কিনা দেখুন</button>
   </div>
   <div class="card">
     <h3>Theme</h3>
@@ -1234,6 +1244,11 @@ function renderSettings(v) {
     Developer: <b>Mujahid</b><br>
     Telegram: <a href="https://t.me/Mrobidrive_bot" target="_blank" rel="noopener">@Mrobidrive_bot</a><br>
     GitHub: <a href="https://github.com/mojahidrobi21-ctrl/telegram-drive" target="_blank" rel="noopener">mojahidrobi21-ctrl/telegram-drive</a></p>
+    <p><b>App update:</b> নতুন version এলে app খুললেই ওপরে
+    "নতুন version এসেছে" লেখা আসবে। ওটায় tap করলেই download হয়ে
+    Install-এর পর্দা আসবে — শুধু <b>Install</b> চাপলেই হবে, আর
+    chat থেকে APK নামাতে হবে না। Android-এর নিরাপত্তার জন্য ওই
+    একবার Install চাপাটা লাগবেই; পুরোপুরি automatic update হয় না।</p>
     <p>আপনার সব ফাইল আপনার নিজের Telegram channel-এই থাকে —
     অন্য কোনো server-এ যায় না। একই bot দিয়ে Android বা iPhone,
     যেখান থেকেই connect করুন, আগের সব ফাইল একই folder-এ ফিরে আসবে।</p>
@@ -2173,6 +2188,92 @@ if (settings.token && settings.chatId) {
     .then(() => { checkInterruptedQueue(); })
     .catch(() => { checkInterruptedQueue(); });
 }
+/* ---- In-app update (Android APK) ---- */
+/* Pure, unit-testable: validate version.json shape + host. */
+function parseUpdateInfo(data) {
+  if (!data || typeof data !== 'object') return null;
+  const versionCode = Number(data.versionCode);
+  const apkUrl = String(data.apkUrl || '');
+  if (!Number.isFinite(versionCode) || versionCode <= 0) return null;
+  let u; try { u = new URL(apkUrl); } catch { return null; }
+  if (u.protocol !== 'https:' || !u.hostname.endsWith('.github.io')) return null;
+  return { version: String(data.version || ''), versionCode,
+           apkUrl, notes: String(data.notes || '') };
+}
+function isNewerVersion(remote, localVersionCode) {
+  return !!remote && Number(remote.versionCode) > Number(localVersionCode || 0);
+}
+let pendingAndroidUpdate = null;
+let androidUpdateChecking = false;
+function localVersionCode() {
+  const b = nativeBridge();
+  try {
+    const code = b && b.getVersionCode ? Number(b.getVersionCode()) : 0;
+    if (code > 0) return code;
+  } catch {}
+  return APP_VERSION_CODE;
+}
+async function checkAndroidUpdate(manual) {
+  const b = nativeBridge();
+  if (!b || !b.downloadAppUpdate || androidUpdateChecking) return;
+  androidUpdateChecking = true;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const res = await fetch(UPDATE_JSON_URL + '?t=' + Date.now(),
+      { cache: 'no-store', signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const info = parseUpdateInfo(await res.json());
+    if (!info) throw new Error('version.json ঠিক নেই');
+    if (isNewerVersion(info, localVersionCode())) {
+      pendingAndroidUpdate = info;
+      const banner = $('#updateBanner');
+      if (banner) {
+        banner.textContent = '✨ নতুন version v' + info.version +
+          ' এসেছে — tap করে Update করুন';
+        banner.classList.remove('hidden');
+        banner.onclick = () => startAndroidUpdate();
+      }
+      if (manual) toast('নতুন version v' + info.version + ' এসেছে — ওপরের লেখাটায় tap করুন।', 6000);
+    } else {
+      pendingAndroidUpdate = null;
+      if (manual) toast('আপনি সবচেয়ে নতুন version-ই ব্যবহার করছেন ✓ (v' + APP_VERSION + ')');
+    }
+  } catch (e) {
+    if (manual) toast('Update check হয়নি — internet দেখে আবার চেষ্টা করুন।', 5000);
+  } finally { androidUpdateChecking = false; }
+}
+function startAndroidUpdate() {
+  const b = nativeBridge();
+  if (!b || !b.downloadAppUpdate || !pendingAndroidUpdate) return;
+  let allowed = true;
+  try { allowed = !b.canInstallPackages || b.canInstallPackages(); } catch {}
+  if (!allowed) {
+    showSheet(`<h3>একবার অনুমতি লাগবে</h3>
+      <p style="line-height:1.8">App-এর ভেতর থেকে update install করতে
+      Android একবার অনুমতি চায়। নিচের বাটনে tap করলে Settings খুলবে —
+      সেখানে <b>"Allow from this source"</b> / <b>"এই app থেকে install
+      করার অনুমতি"</b> চালু করে ফিরে আসুন। তারপর আবার
+      <b>Update</b> চাপলেই download হয়ে Install-এর পর্দা আসবে।</p>
+      <button class="btn" id="permBtn">Settings খুলুন</button>
+      <button class="btn secondary" id="permCancel">পরে করব</button>`);
+    $('#permBtn').onclick = () => {
+      hideSheet();
+      try { b.openInstallPermissionSettings(); } catch {}
+      toast('অনুমতি চালু করে ফিরে এসে আবার Update চাপুন।', 7000);
+    };
+    $('#permCancel').onclick = hideSheet;
+    return;
+  }
+  try {
+    b.downloadAppUpdate(pendingAndroidUpdate.apkUrl, pendingAndroidUpdate.version);
+    toast('নতুন version download হচ্ছে… শেষ হলে Install-এর পর্দা আসবে, সেখানে Install চাপুন।', 9000);
+  } catch {
+    toast('Update শুরু হয়নি — আবার চেষ্টা করুন।', 5000);
+  }
+}
+
 /* Service worker: network-first shell (see sw.js) + active update
    checks, so an iOS home-screen app never stays stuck on an old
    version. When a new worker takes over, show a Bengali banner. */
@@ -2184,12 +2285,20 @@ function showUpdateBanner() {
   b.onclick = () => location.reload();
 }
 async function checkForUpdate(manual) {
+  const b = nativeBridge();
+  if (b && b.downloadAppUpdate) { await checkAndroidUpdate(manual); return; }
   if (!swReg) { if (manual) toast('এই app-এ update check লাগে না (সবসময় নতুন)।'); return; }
   try {
     await swReg.update();
     if (manual && !swReg.installing && !swReg.waiting)
       toast('আপনি সবচেয়ে নতুন version-ই ব্যবহার করছেন ✓ (v' + APP_VERSION + ')');
   } catch { if (manual) toast('Update check হয়নি — internet দেখে আবার চেষ্টা করুন।', 5000); }
+}
+if (nativeBridge() && nativeBridge().downloadAppUpdate) {
+  setTimeout(() => checkAndroidUpdate(false), 2500);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkAndroidUpdate(false);
+  });
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   const hadController = !!navigator.serviceWorker.controller;

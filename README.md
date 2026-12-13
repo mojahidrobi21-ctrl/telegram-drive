@@ -205,3 +205,29 @@ iPhone-এ Telegram Drive খুলুন, "নতুন version এসেছে
 iPhone-এ Telegram Drive খুলুন, "নতুন version এসেছে" এলে tap করুন,
 না এলে app বন্ধ করে আবার খুলুন। Settings-এর About-এ **v2.6** লেখা
 থাকলেই নতুন version চলছে।
+
+## v2.7 — app-এর ভেতর থেকে update (Android)
+
+- **আর chat থেকে APK নামাতে হবে না।** নতুন version এলে Android app
+  খুললেই ওপরে "নতুন version এসেছে — tap করে Update করুন" লেখা
+  আসবে। ওটায় tap করলেই নতুন version download হবে (notification-এ
+  progress দেখা যাবে), তারপর Install-এর পর্দা আসবে — শুধু
+  **Install** চাপলেই update হয়ে যাবে। Settings-এর
+  "App update আছে কিনা দেখুন" বাটন দিয়েও যেকোনো সময় check করা যাবে।
+- প্রথমবার Android একবার অনুমতি চাইতে পারে ("Install unknown
+  apps") — app নিজেই Settings-এর ঠিক জায়গায় নিয়ে যাবে, অনুমতি
+  চালু করে ফিরে এসে আবার Update চাপলেই হবে।
+- সৎ কথা: Android-এর নিরাপত্তার জন্য Install বাটনটা একবার
+  চাপতেই হবে — Play Store-এর বাইরের app পুরোপুরি automatic
+  (silent) update হতে পারে না।
+- কারিগরি দিক: `version.json` আর APK-টা base64 text হিসেবে
+  (`TelegramDrive.apk.b64`) GitHub Pages-এ থাকে, কারণ এই repo
+  প্রকাশের connector শুধু text file push করতে পারে, GitHub release
+  বানাতে পারে না। App download করে নিজেই আসল APK বানিয়ে নেয়।
+  প্রতি release-এ: APK build → `TelegramDrive.apk.b64` আবার তৈরি →
+  `version.json`-এ version/versionCode বাড়ানো → push।
+
+**Update পেতে (শেষবারের মতো হাতে):** Android-এ v2.7 APK আগেরটার
+ওপরে install করুন — এরপর থেকে সব update app-এর ভেতর থেকেই হবে।
+iPhone-এ আগের মতোই "নতুন version এসেছে" এলে tap করুন। Settings-এর
+About-এ **v2.7** লেখা থাকলেই নতুন version চলছে।

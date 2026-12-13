@@ -190,6 +190,55 @@ public class MainActivity extends Activity {
             try { ctx.startService(i); } catch (Exception ignored) { }
         }
 
+        /* ----- In-app update (v2.7) ----- */
+
+        @JavascriptInterface
+        public int getVersionCode() {
+            try {
+                android.content.pm.PackageInfo info =
+                        ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+                return (int) (Build.VERSION.SDK_INT >= 28
+                        ? info.getLongVersionCode() : info.versionCode);
+            } catch (Exception e) { return 0; }
+        }
+
+        /** Android 8+: per-app "install unknown apps" permission. */
+        @JavascriptInterface
+        public boolean canInstallPackages() {
+            if (Build.VERSION.SDK_INT < 26) return true;
+            try { return ctx.getPackageManager().canRequestPackageInstalls(); }
+            catch (Exception e) { return false; }
+        }
+
+        @JavascriptInterface
+        public void openInstallPermissionSettings() {
+            try {
+                Intent i = new Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+            } catch (Exception e) {
+                try {
+                    Intent i = new Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(i);
+                } catch (Exception ignored) { }
+            }
+        }
+
+        /** Download the new APK (base64 text on GitHub Pages) in the
+         *  foreground service, then open the system installer. */
+        @JavascriptInterface
+        public void downloadAppUpdate(String url, String versionName) {
+            Intent i = new Intent(ctx, UploadService.class);
+            i.setAction(UploadService.ACTION_APP_UPDATE);
+            i.putExtra("url", url);
+            i.putExtra("versionName", versionName);
+            startServiceCompat(i);
+        }
+
         @JavascriptInterface
         public void downloadParts(String name, String mime, String partsJson) {
             Intent i = new Intent(ctx, UploadService.class);
