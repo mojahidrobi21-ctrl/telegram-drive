@@ -1,0 +1,4 @@
+*.keystore
+TelegramDrive.apk
+*.idsig
+.DS_Store
