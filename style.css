@@ -75,3 +75,18 @@ input.txt,select.txt,textarea.txt{width:100%;padding:12px 14px;border-radius:14p
 .warn{border-color:rgba(245,158,11,.55)!important;background:rgba(245,158,11,.12)!important}
 .warn h3{color:#f59e0b}
 .queue-bar{display:block;width:100%;margin-top:12px;padding:12px 14px;border-radius:14px;border:1px solid rgba(163,230,53,.5);background:linear-gradient(90deg,rgba(34,211,238,.18),rgba(163,230,53,.16));color:var(--text);font:inherit;font-size:14px;font-weight:800;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* Thumbnails (v2.6): actual photo/video images in lists + grid */
+.thumb{position:relative;overflow:hidden;border-radius:12px;background:var(--card);flex:none}
+.file .thumb{width:44px;height:44px}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb-icon{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:19px}
+.play-badge{position:absolute;right:4px;bottom:4px;width:20px;height:20px;border-radius:50%;background:rgba(2,6,23,.65);color:#fff;font-size:10px;display:flex;align-items:center;justify-content:center;pointer-events:none}
+.photo-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.tile{position:relative;min-width:0}
+.tile-media{cursor:pointer}
+.tile-thumb{width:100%;aspect-ratio:1;border-radius:16px;border:1px solid var(--border)}
+.tile-thumb .thumb-icon{font-size:34px}
+.tile-thumb .play-badge{width:30px;height:30px;font-size:14px;right:7px;bottom:7px}
+.tile-dots{position:absolute;top:2px;right:2px;background:rgba(2,6,23,.45);color:#fff;border-radius:50%;width:28px;height:28px;padding:0;line-height:1}
+.tile-name{font-weight:800;font-size:12.5px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.tile-meta{font-size:11px;color:var(--muted);font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

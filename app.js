@@ -11,7 +11,8 @@ const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
 const LS_DIAG = 'td_diag_v1';
-const APP_VERSION = '2.5';
+const LS_THUMB_CACHE = 'td_thumb_cache_v1'; // fileId -> {path, at} for thumbnails
+const APP_VERSION = '2.6';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -25,7 +26,12 @@ const PART_SIZE = 19 * 1024 * 1024;
    previewed through the bot again. Now every file >19MB is split into
    19MB parts, so every future file is fully downloadable/reassemblable. */
 const CHUNK_THRESHOLD = PART_SIZE; // above this, always chunk
-const PACE_MS = 1200;                     // pause between sendDocument calls
+/* v2.6: uploads run in parallel (up to 3 sendDocument calls at once)
+   instead of one-at-a-time with a fixed 1.2s pause between every file
+   and part — that pause alone cost ~1.2s per photo. The limiter below
+   backs off automatically if Telegram answers 429. Index writes/pins
+   keep their own pacing (they are what triggered 429s originally). */
+const MAX_PARALLEL_UPLOADS = 3;
 const LS_QUEUE = 'td_queue_v2';           // persisted upload queue metadata
 const LS_PARTS = 'td_parts_v2';           // persisted uploaded-parts progress
 const INDEX_NAME = 'telegram-drive-index.json';
@@ -81,11 +87,16 @@ let currentFolder = null;       // folder id filter on home
 let searchText = '';
 let busy = false;
 
-/* Upload queue: jobs run one at a time. A job holds the File object
+/* Upload queue: up to MAX_PARALLEL_UPLOADS sendDocument calls run at
+   once — across different files and across parts of one chunked file —
+   capped by the adaptive limiter below. A job holds the File object
    (memory only); its metadata + uploaded parts persist in localStorage
    so an interrupted upload resumes when the same file is picked again. */
-let uploadQueue = [];           // {id,file,dest,state,progress,partsDone,totalParts,error,startedAt,bytesSent}
+let uploadQueue = [];           // {id,file,dest,state,progress,partsDone,totalParts,error,startedAt,bytesSent,rateBps}
 let queueRunning = false;
+let indexFlushing = false;      // an index push is in flight (batched)
+let indexFlushPromise = null;   // serializes index pushes
+let lastQueueUiAt = 0;          // throttle queue UI repaints
 let indexDirty = false;         // index needs pushIndex() (batched)
 let filesSinceIndexPush = 0;
 let wakeLock = null;
@@ -203,6 +214,44 @@ function fmtEta(sec) {
   if (sec < 3600) return `আর প্রায় ${Math.ceil(sec / 60)} মিনিট`;
   return `আর প্রায় ${(sec / 3600).toFixed(1)} ঘণ্টা`;
 }
+function fmtSpeed(bps) {
+  if (!bps || !isFinite(bps) || bps <= 0) return '';
+  if (bps < 1024) return Math.round(bps) + ' B/s';
+  if (bps < 1048576) return (bps / 1024).toFixed(bps < 10240 ? 1 : 0) + ' KB/s';
+  return (bps / 1048576).toFixed(2) + ' MB/s';
+}
+/* Adaptive upload limiter: at most `max` sendDocument calls in flight.
+   A Telegram 429 lowers the limit (3→2→1) and pauses new starts for
+   retry_after; every 5 clean successes raise it back by one, up to max.
+   Pure logic (sleep injected) so it can be simulated in tests. */
+function makeUploadLimiter(max, sleepFn) {
+  let limit = max, active = 0, waitUntil = 0, successes = 0;
+  const waiters = [];
+  const wake = () => { while (waiters.length) waiters.shift()(); };
+  return {
+    get limit() { return limit; },
+    get active() { return active; },
+    async acquire() {
+      for (;;) {
+        const wait = waitUntil - Date.now();
+        if (wait > 0) { await sleepFn(Math.min(wait, 1000)); continue; }
+        if (active < limit) { active++; return; }
+        await new Promise(r => waiters.push(r));
+      }
+    },
+    release() { active = Math.max(0, active - 1); wake(); },
+    onRateLimit(retryAfterMs) {
+      limit = Math.max(1, limit - 1);
+      successes = 0;
+      waitUntil = Math.max(waitUntil, Date.now() + Math.max(0, retryAfterMs || 0));
+    },
+    onSuccess() {
+      successes++;
+      if (successes >= 5 && limit < max) { limit++; successes = 0; wake(); }
+    },
+  };
+}
+const uploadLimiter = makeUploadLimiter(MAX_PARALLEL_UPLOADS, sleep);
 /* Run fn(); on Telegram 429 wait retry_after seconds (counting down via
    onWait) and retry automatically. Other errors pass through. */
 async function withRateLimitRetry(fn, onWait, maxRetries = 10) {
@@ -564,13 +613,15 @@ async function scanUpdatesForDrivePosts() {
     if (partMatch) {
       const key = partMatch[3];
       if (!partGroups.has(key)) partGroups.set(key,
-        { name: fileName, folderId: folder.id, total: Number(partMatch[2]), parts: [], date });
+        { name: fileName, folderId: folder.id, total: Number(partMatch[2]), parts: [], date,
+          thumbFileId: (doc.thumbnail && doc.thumbnail.file_id) || '' });
       partGroups.get(key).parts.push({ i: Number(partMatch[1]) - 1,
         fileId: doc.file_id, messageId: m.message_id, size: doc.file_size || 0 });
     } else {
       index.files.push({ id: uid(), name: fileName, folderId: folder.id,
         size: doc.file_size || 0, mime: doc.mime_type || '', date,
-        fileId: doc.file_id, messageId: m.message_id, fav: false, chunked: false });
+        fileId: doc.file_id, messageId: m.message_id, fav: false, chunked: false,
+        thumbFileId: (doc.thumbnail && doc.thumbnail.file_id) || undefined });
       added++;
     }
   }
@@ -580,7 +631,8 @@ async function scanUpdatesForDrivePosts() {
     index.files.push({ id: uid(), name: g.name, folderId: g.folderId,
       size: g.parts.reduce((sum, p) => sum + p.size, 0), mime: '',
       date: g.date, fileId: g.parts[0].fileId,
-      messageId: g.parts[0].messageId, fav: false, chunked: true, parts: g.parts });
+      messageId: g.parts[0].messageId, fav: false, chunked: true, parts: g.parts,
+      thumbFileId: g.thumbFileId || undefined });
     added++;
   }
   return added;
@@ -842,6 +894,130 @@ async function recoverFiles() {
   }
 }
 
+/* ---------------- Thumbnails ----------------
+   Lists used to show only generic icons, so the user could not tell
+   IMG_0153.jpeg from IMG_0154.jpeg. Photos now show the actual image:
+   an <img> can display the Telegram /file/ URL cross-origin even
+   though JS fetch of it is CORS-blocked. file_path results are cached
+   per file_id in localStorage (paths only, never the token) so opening
+   a 33-photo grid does not fire 33 getFile calls every time; a broken
+   image invalidates the cache entry and re-fetches once. Loading is
+   lazy via IntersectionObserver, max 3 getFile calls at once. */
+function thumbFileIdFor(f) {
+  if (!f || f.kind) return null;
+  if (f.thumbFileId) return f.thumbFileId;
+  // Photo uploaded as a document: the file itself is the image.
+  // Chunked or >20MB single files cannot come through getFile.
+  if (typeOf(f.mime, f.name) === 'photos' && !f.chunked && f.fileId &&
+      (f.size || 0) <= MAX_DOWNLOAD) return f.fileId;
+  return null; // old videos without a stored thumbnail: play-icon tile
+}
+function loadThumbCache() { return loadJSON(LS_THUMB_CACHE, {}); }
+function cachedThumbUrl(fileId) {
+  const c = loadThumbCache()[fileId];
+  if (!c || !c.path || !settings.token) return null;
+  if (Date.now() - (c.at || 0) > 6 * 3600 * 1000) return null; // paths expire
+  return `https://api.telegram.org/file/bot${settings.token}/${c.path}`;
+}
+function saveThumbPath(fileId, path) {
+  const cache = loadThumbCache();
+  cache[fileId] = { path, at: Date.now() };
+  const keys = Object.keys(cache);
+  if (keys.length > 500) // prune oldest, keep storage sane
+    keys.sort((a, b) => (cache[a].at || 0) - (cache[b].at || 0))
+      .slice(0, keys.length - 500).forEach(k => delete cache[k]);
+  try { localStorage.setItem(LS_THUMB_CACHE, JSON.stringify(cache)); } catch {}
+}
+function dropThumbPath(fileId) {
+  const cache = loadThumbCache();
+  delete cache[fileId];
+  try { localStorage.setItem(LS_THUMB_CACHE, JSON.stringify(cache)); } catch {}
+}
+let thumbActive = 0;
+const thumbWaiters = [];
+const thumbPending = new Map();
+async function fetchThumbUrl(fileId, force) {
+  if (!force) {
+    const hit = cachedThumbUrl(fileId);
+    if (hit) return hit;
+    if (thumbPending.has(fileId)) return thumbPending.get(fileId);
+  }
+  const job = (async () => {
+    while (thumbActive >= 3) await new Promise(r => thumbWaiters.push(r));
+    thumbActive++;
+    try {
+      const f = await tg('getFile', { file_id: fileId }, 60000, () => {});
+      saveThumbPath(fileId, f.file_path);
+      return `https://api.telegram.org/file/bot${settings.token}/${f.file_path}`;
+    } finally {
+      thumbActive--;
+      const w = thumbWaiters.shift(); if (w) w();
+      thumbPending.delete(fileId);
+    }
+  })();
+  thumbPending.set(fileId, job);
+  return job;
+}
+function thumbHtml(f, cls) {
+  const m = folderMeta(f.folderId);
+  const fileId = thumbFileIdFor(f);
+  const icon = typeOf(f.mime, f.name) === 'videos' ? '▶' : m.icon;
+  if (!fileId) return cls
+    ? `<div class="thumb ${cls}"><span class="thumb-icon ${m.cls}">${icon}</span>${typeOf(f.mime, f.name) === 'videos' ? '<span class="play-badge">▶</span>' : ''}</div>`
+    : `<div class="chip ${m.cls}">${icon}</div>`;
+  const url = cachedThumbUrl(fileId);
+  if (url) return `<div class="thumb ${cls || ''}"><img src="${esc(url)}" alt="" loading="lazy" decoding="async" data-thumb-img="${esc(fileId)}">${typeOf(f.mime, f.name) === 'videos' ? '<span class="play-badge">▶</span>' : ''}</div>`;
+  return `<div class="thumb ${cls || ''}" data-thumb="${esc(fileId)}"><span class="thumb-icon ${m.cls}">${icon}</span>${typeOf(f.mime, f.name) === 'videos' ? '<span class="play-badge">▶</span>' : ''}</div>`;
+}
+function setThumbImg(box, fileId, url, retried) {
+  const img = document.createElement('img');
+  img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
+  img.dataset.thumbImg = fileId;
+  if (retried) img.dataset.thumbRetried = '1';
+  img.onerror = () => handleThumbError(img);
+  img.src = url;
+  const icon = box.querySelector('.thumb-icon');
+  if (icon) icon.remove();
+  box.prepend(img);
+}
+async function handleThumbError(img) {
+  // Expired file_path: drop the cache entry and re-getFile once.
+  const fileId = img.dataset.thumbImg;
+  if (!fileId || img.dataset.thumbRetried) { img.remove(); return; }
+  dropThumbPath(fileId);
+  try {
+    const url = await fetchThumbUrl(fileId, true);
+    const box = img.parentElement;
+    img.remove();
+    if (box) setThumbImg(box, fileId, url, true);
+  } catch { img.remove(); }
+}
+let thumbObserver = null;
+function hydrateThumbs(root) {
+  root.querySelectorAll('img[data-thumb-img]').forEach(img => {
+    img.onerror = () => handleThumbError(img);
+  });
+  const boxes = [...root.querySelectorAll('[data-thumb]')];
+  if (!boxes.length) return;
+  const load = async (box) => {
+    const fileId = box.dataset.thumb;
+    delete box.dataset.thumb;
+    try { setThumbImg(box, fileId, await fetchThumbUrl(fileId)); }
+    catch { /* keep the icon tile */ }
+  };
+  if (!('IntersectionObserver' in window)) { boxes.forEach(load); return; }
+  if (!thumbObserver) {
+    thumbObserver = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        if (!e.isIntersecting) continue;
+        thumbObserver.unobserve(e.target);
+        if (e.target.dataset.thumb) e.target._thumbLoad();
+      }
+    }, { rootMargin: '300px' });
+  }
+  boxes.forEach(box => { box._thumbLoad = () => load(box); thumbObserver.observe(box); });
+}
+
 /* ---------------- UI ---------------- */
 function applyTheme(t) {
   document.body.className = t;
@@ -856,7 +1032,7 @@ function fileRow(f) {
     : isNote ? esc((f.text || '').slice(0, 60))
     : `${fmtSize(f.size)} • ${esc(m.name)} • ${fmtDate(f.date)}`;
   return `<div class="file">
-    <div class="chip ${isLink || isNote ? 'custom' : m.cls}">${chip}</div>
+    ${isLink || isNote ? `<div class="chip custom">${chip}</div>` : thumbHtml(f)}
     <div class="fmain" data-open="${f.id}">
       <div class="fname">${f.fav ? '★ ' : ''}${esc(f.name)}</div>
       <div class="fmeta">${sub}${isLink || isNote ? ` • ${esc(m.name)} • ${fmtDate(f.date)}` : ''}</div>
@@ -910,7 +1086,11 @@ function render() {
     : view === 'fav' ? 'Favourite'
     : currentFolder ? folderMeta(currentFolder).name : 'সাম্প্রতিক ফাইল';
   html += `<div class="sec"><b>${esc(title)}</b>${currentFolder && !searchText ? '<button id="clearCat">সব দেখুন</button>' : ''}</div>`;
-  html += list.length ? list.map(fileRow).join('')
+  const isGrid = view === 'home' && !searchText &&
+    (currentFolder === 'photos' || currentFolder === 'videos');
+  html += list.length
+    ? (isGrid ? `<div class="photo-grid">${list.map(gridTile).join('')}</div>`
+              : list.map(fileRow).join(''))
     : `<div class="empty">${syncState === 'syncing'
         ? '⟳ Sync হচ্ছে…<br>আপনার আগের ফাইলগুলো আনা হচ্ছে, একটু অপেক্ষা করুন।'
         : syncState === 'error'
@@ -925,6 +1105,16 @@ function render() {
   const cc = $('#clearCat'); if (cc) cc.onclick = () => { currentFolder = null; render(); };
   const sr = $('#syncRetry'); if (sr) sr.onclick = () => syncFromChannel(false).catch(() => {});
   bindFileRows(v);
+  hydrateThumbs(v);
+}
+function gridTile(f) {
+  const m = folderMeta(f.folderId);
+  return `<div class="tile">
+    <div class="tile-media" data-open="${f.id}">${thumbHtml(f, 'tile-thumb')}</div>
+    <button class="dots tile-dots" data-menu="${f.id}" aria-label="আরো">⋮</button>
+    <div class="tile-name" data-open="${f.id}">${f.fav ? '★ ' : ''}${esc(f.name)}</div>
+    <div class="tile-meta">${fmtSize(f.size)} • ${fmtDate(f.date)}</div>
+  </div>`;
 }
 function bindFileRows(v) {
   v.querySelectorAll('[data-open]').forEach(el => el.onclick = () => openFile(el.dataset.open));
@@ -1018,6 +1208,12 @@ function renderSettings(v) {
     19MB-এর বড় ফাইল app নিজে ছোট ছোট অংশে ভাগ করে পাঠায়, আর
     download-এর সময় আবার জোড়া লাগিয়ে পুরো ফাইলটাই দেয়। Folder-এ ফাইলটা
     একটাই দেখাবে — অংশগুলো শুধু channel-এর ভেতরে থাকে।</p>
+    <p><b>Upload-এর গতি:</b> app এখন একসাথে ৩টা পর্যন্ত ফাইল/অংশ পাঠায়,
+    তাই আগের চেয়ে দ্রুত upload হবে, আর upload-এর সময় আসল গতিটা
+    (MB/s) দেখাও যাবে। তবে গতি শেষ পর্যন্ত আপনার internet
+    connection-এর ওপরেই নির্ভর করে — connection ধীর হলে app চাইলেও
+    এর বেশি গতি পাওয়া যাবে না। ভালো Wi-Fi বা শক্ত mobile network-এ
+    সবচেয়ে দ্রুত হবে।</p>
     <p><b>Download:</b> প্রতিটা ফাইলে tap করলেই Download বাটন পাবেন।
     Android app-এ সব ফাইল সরাসরি Downloads folder-এ নেমে আসবে।
     iPhone-এ ছোট ফাইল নতুন page-এ খুলবে (সেখান থেকে save করুন), আর
@@ -1629,17 +1825,36 @@ window.addEventListener('beforeunload', (e) => {
   if (queueRunning && !nativeBridge()) { e.preventDefault(); e.returnValue = ''; }
 });
 
+function queueTotals() {
+  const activeJobs = uploadQueue.filter(j => ['uploading', 'ratewait', 'waiting'].includes(j.state));
+  const rate = activeJobs.reduce((sum, j) => sum + (j.rateBps || 0), 0);
+  const remaining = activeJobs.reduce((sum, j) => sum + Math.max(0, j.file.size - (j.bytesSent || 0)), 0);
+  return { activeJobs, rate, remaining };
+}
 function queueSheetHtml() {
+  const { activeJobs, rate, remaining } = queueTotals();
+  const summary = activeJobs.length
+    ? `<p style="font-weight:800;margin:6px 0">⬆ ${activeJobs.length} ফাইল upload হচ্ছে` +
+      `${rate > 0 ? ` • গতি: ${fmtSpeed(rate)}` : ''}` +
+      `${rate > 0 && remaining > 0 ? ` • ${fmtEta(remaining / rate)}` : ''}</p>` +
+      `<p style="color:var(--muted);font-weight:600;line-height:1.6;margin:4px 0">` +
+      `App একসাথে ${MAX_PARALLEL_UPLOADS}টা পর্যন্ত পাঠিয়ে আপনার internet-এর পুরো ` +
+      `গতি ব্যবহারের চেষ্টা করে। তবে আসল গতি আপনার internet connection-এর ` +
+      `ওপরেই নির্ভর করে — connection ধীর হলে upload-ও ধীর হবে।</p>`
+    : '';
   const rows = uploadQueue.map(j => {
     const pct = Math.round((j.progress || 0) * 100);
     let stateLine = '';
     if (j.state === 'waiting') stateLine = 'অপেক্ষা করছে…';
-    else if (j.state === 'uploading') {
-      const eta = j.bytesSent > 0 && j.startedAt
-        ? fmtEta((j.file.size - j.bytesSent) / (j.bytesSent / ((Date.now() - j.startedAt) / 1000))) : '';
-      stateLine = `${pct}% • ${j.totalParts > 1 ? `Part ${Math.min(j.partsDone + 1, j.totalParts)}/${j.totalParts} • ` : ''}${eta}`;
+    else if (j.state === 'uploading' || j.state === 'ratewait') {
+      const eta = j.rateBps > 0
+        ? fmtEta(Math.max(0, j.file.size - j.bytesSent) / j.rateBps) : '';
+      stateLine = `${pct}%` +
+        `${j.rateBps > 0 ? ` • গতি: ${fmtSpeed(j.rateBps)}` : ''}` +
+        `${j.totalParts > 1 ? ` • Part ${j.partsDone}/${j.totalParts} হয়ে গেছে` : ''}` +
+        `${eta ? ` • ${eta}` : ''}` +
+        `${j.waitText ? ` • ${j.waitText}` : ''}`;
     }
-    else if (j.state === 'ratewait') stateLine = j.waitText || 'Telegram একটু অপেক্ষা করতে বলছে…';
     else if (j.state === 'indexing') stateLine = 'সব device-এর জন্য তালিকা save হচ্ছে…';
     else if (j.state === 'done') stateLine = 'হয়ে গেছে ✓ Telegram-এ saved';
     else if (j.state === 'failed') stateLine = 'হয়নি: ' + (j.error || '');
@@ -1654,7 +1869,8 @@ function queueSheetHtml() {
   const bgNote = nativeBridge()
     ? 'Upload চলার সময় app থেকে বের হয়ে গেলেও, screen বন্ধ করলেও upload চলতে থাকবে — ওপরে notification দেখুন।'
     : 'বড় ফাইলের সময় app-টা খোলা রাখুন। মাঝপথে থামলে আবার একই ফাইল বেছে নিলে বাকি অংশ থেকে শুরু হবে।';
-  return `<h3>Upload</h3>${rows}
+  return `<h3>Upload</h3>${summary}${rows}
+    ${indexFlushing ? '<p style="font-weight:800">সব device-এর জন্য তালিকা save হচ্ছে…</p>' : ''}
     <p style="color:var(--muted);font-weight:600;line-height:1.6">${bgNote}</p>
     <button class="btn secondary" id="queueClose">বন্ধ করুন (upload চলতে থাকবে)</button>`;
 }
@@ -1666,25 +1882,34 @@ function showQueueSheet() {
     if (job) { job.state = 'waiting'; job.error = ''; persistQueue(); runQueue(); showQueueSheet(); }
   });
 }
-function refreshQueueUi() {
-  const active = uploadQueue.some(j => ['waiting', 'uploading', 'ratewait', 'indexing'].includes(j.state));
+function refreshQueueUi(force) {
+  const now = Date.now();
+  if (!force && now - lastQueueUiAt < 250) return;
+  lastQueueUiAt = now;
+  const { activeJobs, rate } = queueTotals();
   const bar = $('#queueBar');
   if (bar) {
     bar.classList.toggle('hidden', !uploadQueue.length);
-    const cur = uploadQueue.find(j => ['uploading', 'ratewait', 'indexing'].includes(j.state));
     const done = uploadQueue.filter(j => j.state === 'done').length;
-    bar.textContent = cur
-      ? `⬆ ${cur.file.name} — ${cur.state === 'ratewait' ? (cur.waitText || 'অপেক্ষা…') : Math.round((cur.progress || 0) * 100) + '%'} (tap করে দেখুন)`
-      : active ? `⬆ Upload অপেক্ষা করছে… (tap করে দেখুন)`
+    const uploading = activeJobs.filter(j => j.state !== 'waiting');
+    bar.textContent = uploading.length
+      ? `⬆ ${uploading.length} ফাইল upload হচ্ছে${rate > 0 ? ` — গতি: ${fmtSpeed(rate)}` : ''} (tap করে দেখুন)`
+      : activeJobs.length ? `⬆ Upload অপেক্ষা করছে… (tap করে দেখুন)`
+      : indexFlushing ? `⬆ তালিকা save হচ্ছে… (tap করে দেখুন)`
       : `⬆ ${done} ফাইল upload হয়ে গেছে (tap করে দেখুন)`;
   }
   if (!$('#modal').classList.contains('hidden') && $('#queueClose')) showQueueSheet();
   const b = nativeBridge();
   if (b && b.updateUploadProgress) {
-    const cur = uploadQueue.find(j => ['uploading', 'ratewait', 'indexing'].includes(j.state));
-    if (cur) try { b.updateUploadProgress(cur.file.name,
-      Math.round((cur.progress || 0) * 100),
-      cur.state === 'ratewait' ? (cur.waitText || '') : ''); } catch {}
+    const uploading = activeJobs.filter(j => j.state !== 'waiting');
+    if (uploading.length) {
+      const total = uploading.reduce((sum, j) => sum + j.file.size, 0);
+      const sent = uploading.reduce((sum, j) => sum + (j.bytesSent || 0), 0);
+      try { b.updateUploadProgress(
+        uploading.length === 1 ? uploading[0].file.name : `${uploading.length} ফাইল upload হচ্ছে`,
+        total ? Math.round(sent / total * 100) : 0,
+        rate > 0 ? `গতি: ${fmtSpeed(rate)}` : ''); } catch {}
+    }
   }
 }
 
@@ -1724,14 +1949,28 @@ async function runQueue() {
     }).catch(() => {});
   }
   try {
+    const running = new Set();
     for (;;) {
-      const job = uploadQueue.find(j => j.state === 'waiting');
-      if (!job) break;
-      await uploadOne(job);
-      persistQueue(); refreshQueueUi();
-      // Batch index pushes: every 10 files, and once when the queue drains.
-      if (indexDirty && filesSinceIndexPush >= 10) await flushIndex();
-      if (uploadQueue.some(j => j.state === 'waiting')) await sleep(PACE_MS);
+      // Start waiting jobs up to the parallel cap. The limiter inside
+      // uploadOne caps actual sendDocument calls across jobs AND parts,
+      // so a single chunked file also uploads its parts in parallel.
+      // No fixed pause between files any more (that was the old 1.2s).
+      while (running.size < MAX_PARALLEL_UPLOADS) {
+        const job = uploadQueue.find(j => j.state === 'waiting');
+        if (!job) break;
+        job.state = 'uploading';
+        const pr = uploadOne(job)
+          .catch(() => {})
+          .then(() => { running.delete(pr); persistQueue(); refreshQueueUi(true); });
+        running.add(pr);
+      }
+      // Batch index pushes: every 10 files, and once when the queue
+      // drains. A mid-queue flush runs alongside uploads; flushIndex
+      // serializes pushes and only clears what it actually wrote.
+      if (indexDirty && filesSinceIndexPush >= 10 && !indexFlushPromise)
+        flushIndex();
+      if (!running.size && !indexFlushPromise) break;
+      await Promise.race([...running, indexFlushPromise].filter(Boolean));
     }
     if (indexDirty) await flushIndex();
   } finally {
@@ -1739,25 +1978,71 @@ async function runQueue() {
     releaseWakeLock();
     const bb = nativeBridge();
     if (bb && bb.stopUploadKeepAlive) try { bb.stopUploadKeepAlive(); } catch {}
-    persistQueue(); refreshQueueUi();
+    persistQueue(); refreshQueueUi(true);
   }
 }
-async function flushIndex() {
-  const cur = uploadQueue.find(j => j.state === 'done');
-  if (cur) { cur.state = 'indexing'; refreshQueueUi(); }
-  try {
-    const res = await pushIndex();
-    indexDirty = false; filesSinceIndexPush = 0;
-    if (cur) cur.state = 'done';
-    if (res && res.healed) {
-      syncState = 'ok'; lastSyncAt = Date.now(); syncError = '';
-      setStatus(`✅ তালিকা ঠিক করে দেওয়া হয়েছে — এখন মোট ${index.files.length} ফাইল সব device-এ দেখা যাবে।`);
+function flushIndex() {
+  if (indexFlushPromise) return indexFlushPromise;
+  const covered = filesSinceIndexPush;
+  indexFlushing = true; refreshQueueUi(true);
+  indexFlushPromise = (async () => {
+    try {
+      const res = await pushIndex();
+      filesSinceIndexPush = Math.max(0, filesSinceIndexPush - covered);
+      if (!filesSinceIndexPush) indexDirty = false;
+      if (res && res.healed) {
+        syncState = 'ok'; lastSyncAt = Date.now(); syncError = '';
+        setStatus(`✅ তালিকা ঠিক করে দেওয়া হয়েছে — এখন মোট ${index.files.length} ফাইল সব device-এ দেখা যাবে।`);
+      }
+    } catch (e) {
+      setStatus('ফাইল upload হয়েছে, কিন্তু তালিকা sync হয়নি: ' + e.message + ' — ⟳ sync চাপুন।', true);
+    } finally {
+      indexFlushing = false;
+      indexFlushPromise = null;
+      render(); refreshQueueUi(true);
     }
-  } catch (e) {
-    if (cur) cur.state = 'done';
-    setStatus('ফাইল upload হয়েছে, কিন্তু তালিকা sync হয়নি: ' + e.message + ' — ⟳ sync চাপুন।', true);
+  })();
+  return indexFlushPromise;
+}
+/* One sendDocument under the adaptive limiter. On 429 the slot is
+   RELEASED while waiting retry_after (so other files keep moving),
+   the limiter drops its parallel limit, and this part retries. */
+async function uploadPartWithRetry(job, fields, blob, partName, onProgress) {
+  for (let attempt = 0; ; attempt++) {
+    await uploadLimiter.acquire();
+    let released = false;
+    try {
+      const msg = await tgUploadOnce('sendDocument', fields, 'document', blob, partName, onProgress);
+      uploadLimiter.onSuccess();
+      return msg;
+    } catch (e) {
+      if (!e || !e.retryAfter || attempt >= 10) throw e;
+      uploadLimiter.onRateLimit(e.retryAfter * 1000);
+      uploadLimiter.release(); released = true;
+      let left = Math.min(e.retryAfter, 300);
+      job.rateWaits = (job.rateWaits || 0) + 1;
+      while (left > 0) {
+        job.waitText = `Telegram একটু অপেক্ষা করতে বলছে… ${left} সেকেন্ড`;
+        refreshQueueUi(true);
+        await sleep(Math.min(1000, left * 1000));
+        left -= 1;
+      }
+      job.rateWaits--;
+      if (!job.rateWaits) job.waitText = '';
+      refreshQueueUi(true);
+    } finally {
+      if (!released) uploadLimiter.release();
+    }
   }
-  render(); refreshQueueUi();
+}
+function updateJobSpeed(job) {
+  const now = Date.now();
+  if (!job._sampleAt) { job._sampleAt = now; job._sampleBytes = job.bytesSent; return; }
+  const dt = now - job._sampleAt;
+  if (dt < 400) return;
+  const instant = Math.max(0, (job.bytesSent - job._sampleBytes) / dt * 1000);
+  job.rateBps = job.rateBps ? job.rateBps * 0.6 + instant * 0.4 : instant;
+  job._sampleAt = now; job._sampleBytes = job.bytesSent;
 }
 
 async function uploadOne(job) {
@@ -1766,7 +2051,7 @@ async function uploadOne(job) {
   job.totalParts = plan.length;
   job.state = 'uploading';
   job.startedAt = Date.now();
-  job.bytesSent = 0;
+  job.rateBps = 0; job._sampleAt = 0; job._sampleBytes = 0; job.waitText = ''; job.rateWaits = 0;
   const key = partKey(file);
   const progressMap = loadPartsProgress();
   let saved = progressMap[key];
@@ -1775,52 +2060,52 @@ async function uploadOne(job) {
     progressMap[key] = saved; savePartsProgress(progressMap);
   }
   job.partsDone = Object.keys(saved.parts).length;
+  // Bytes already in Telegram from an interrupted upload (resume) count
+  // toward progress but not toward the live speed.
+  const baseBytes = plan.reduce((sum, part) => sum + (saved.parts[part.i] ? part.size : 0), 0);
+  const partProgress = {};
+  job.bytesSent = baseBytes;
+  job.progress = file.size ? baseBytes / file.size : 0;
+  const recount = () => {
+    job.bytesSent = baseBytes +
+      Object.values(partProgress).reduce((sum, n) => sum + n, 0);
+    job.progress = file.size ? Math.min(1, job.bytesSent / file.size) : 1;
+    updateJobSpeed(job);
+  };
   if (job.partsDone > 0)
     toast(`আগের upload থেকে আবার শুরু হচ্ছে — ${job.partsDone}/${plan.length} অংশ আগেই গেছে।`, 5000);
-  refreshQueueUi();
+  refreshQueueUi(true);
   try {
-    for (const part of plan) {
-      if (saved.parts[part.i]) { job.bytesSent += part.size; continue; }
+    const pending = plan.filter(part => !saved.parts[part.i]);
+    const results = await Promise.allSettled(pending.map(async (part) => {
       const blob = file.slice(part.start, part.end);
       const partName = plan.length > 1
         ? `${file.name}.part${String(part.i + 1).padStart(3, '0')}` : file.name;
       const caption = plan.length > 1
         ? `📁 ${folderMeta(job.dest).name}\n${file.name}\nPart ${part.i + 1}/${plan.length} • ${saved.uploadId}`
         : `📁 ${folderMeta(job.dest).name}\n${file.name}`;
-      const baseSent = job.bytesSent;
-      const msg = await tgUpload('sendDocument',
-        { chat_id: settings.chatId, caption }, 'document', blob, partName,
-        (p) => {
-          job.bytesSent = baseSent + p * part.size;
-          job.progress = job.bytesSent / file.size;
-          if (job.state === 'ratewait') job.state = 'uploading';
-          refreshQueueUi();
-        },
-        (s) => {
-          if (s > 0) {
-            job.state = 'ratewait';
-            job.waitText = `Telegram একটু অপেক্ষা করতে বলছে… ${s} সেকেন্ড`;
-          } else if (job.state === 'ratewait') job.state = 'uploading';
-          refreshQueueUi();
-        });
+      const msg = await uploadPartWithRetry(job,
+        { chat_id: settings.chatId, caption }, blob, partName,
+        (p) => { partProgress[part.i] = p * part.size; recount(); refreshQueueUi(); });
       const doc = msg.document || {};
+      if (doc.thumbnail && doc.thumbnail.file_id) saved.thumbFileId = doc.thumbnail.file_id;
       saved.parts[part.i] = { i: part.i, fileId: doc.file_id, messageId: msg.message_id, size: part.size };
       progressMap[key] = saved; savePartsProgress(progressMap);
       job.partsDone = Object.keys(saved.parts).length;
-      job.bytesSent = baseSent + part.size;
-      job.progress = job.bytesSent / file.size;
-      job.state = 'uploading';
-      refreshQueueUi();
-      if (part.i < plan.length - 1) await sleep(PACE_MS);
-    }
-    const parts = plan.map(p => saved.parts[p.i]);
+      partProgress[part.i] = part.size;
+      recount(); refreshQueueUi(true);
+    }));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
+    const parts = plan.map(part => saved.parts[part.i]);
     index.files.push({ id: uid(), name: file.name, folderId: job.dest,
       size: file.size, mime: file.type || '', date: Date.now(),
       fileId: parts[0].fileId, messageId: parts[0].messageId, fav: false,
       chunked: plan.length > 1, uploadId: saved.uploadId,
+      thumbFileId: saved.thumbFileId || undefined,
       parts: plan.length > 1 ? parts : undefined });
     delete progressMap[key]; savePartsProgress(progressMap);
-    job.state = 'done'; job.progress = 1;
+    job.state = 'done'; job.progress = 1; job.bytesSent = file.size; job.rateBps = 0;
     cacheIndex();
     indexDirty = true; filesSinceIndexPush++;
     render();
@@ -1828,9 +2113,10 @@ async function uploadOne(job) {
   } catch (e) {
     job.state = 'failed';
     job.error = e.message;
+    job.rateBps = 0;
     setStatus('Upload হয়নি: ' + e.message, true);
   }
-  persistQueue(); refreshQueueUi();
+  persistQueue(); refreshQueueUi(true);
 }
 
 /* On load: tell the user if a previous queue was interrupted. File

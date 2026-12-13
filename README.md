@@ -186,3 +186,22 @@ Settings-এর About-এ **v2.4** লেখা থাকলেই নতুন 
 iPhone-এ Telegram Drive খুলুন, "নতুন version এসেছে" এলে tap করুন,
 না এলে app বন্ধ করে আবার খুলুন। Settings-এর About-এ **v2.5** লেখা
 থাকলেই নতুন version চলছে।
+
+## v2.6 — দ্রুত upload + ছবির thumbnail
+
+- **Parallel upload:** এখন একসাথে ৩টা পর্যন্ত ফাইল/অংশ upload হয়
+  (আগে একটা একটা করে, মাঝে ১.২ সেকেন্ড করে বিরতি ছিল)। Telegram
+  "অপেক্ষা করুন" বললে app নিজে গতি কমিয়ে আবার ধীরে ধীরে বাড়ায়।
+- Upload-এর সময় **আসল গতি (MB/s) আর বাকি সময়** দেখা যাবে।
+  তবে গতি শেষ পর্যন্ত আপনার internet connection-এর ওপরেই নির্ভর
+  করে — connection ধীর হলে upload-ও ধীর হবে।
+- **ছবির thumbnail:** Photos-এ tap করলে এখন সব ছবি আসল ছবি সহ
+  grid আকারে দেখা যাবে, কোনটা কোন ছবি চেনা যাবে। Videos-এও
+  একই grid; নতুন upload করা video-র ছবি (poster) দেখা যাবে,
+  পুরনো video-তে play বাটনসহ tile থাকবে। সাম্প্রতিক ফাইলের
+  তালিকাতেও ছোট thumbnail দেখা যাবে।
+
+**Update পেতে:** Android-এ নতুন APK আগেরটার ওপরে install করুন।
+iPhone-এ Telegram Drive খুলুন, "নতুন version এসেছে" এলে tap করুন,
+না এলে app বন্ধ করে আবার খুলুন। Settings-এর About-এ **v2.6** লেখা
+থাকলেই নতুন version চলছে।
