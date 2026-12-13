@@ -11,7 +11,7 @@ const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
 const LS_DIAG = 'td_diag_v1';
-const APP_VERSION = '2.2';
+const APP_VERSION = '2.3';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -41,6 +41,29 @@ function saveDiag(patch) {
   diag = { ...diag, ...patch, version: APP_VERSION, at: Date.now() };
   try { localStorage.setItem(LS_DIAG, JSON.stringify(diag)); } catch {}
 }
+/* Real error details for diagnostics: which step failed + the raw
+   browser/Telegram error, token always scrubbed. Before v2.3 every
+   index-download failure was mislabelled "internet খুব ধীর". */
+function cleanErrText(x) {
+  let t = String(x || '');
+  if (settings.token) t = t.split(settings.token).join('***');
+  return t.slice(0, 240);
+}
+function stepError(step, err, bnMessage) {
+  const e = new Error(bnMessage);
+  e.step = step;
+  e.rawName = (err && err.name) || '';
+  e.rawMessage = cleanErrText((err && err.message) || err);
+  return e;
+}
+function diagFromError(e) {
+  return { lastError: e ? e.message : '', lastStep: (e && e.step) || '',
+    lastRawError: e ? cleanErrText(((e.rawName ? e.rawName + ': ' : '') + (e.rawMessage || ''))) : '' };
+}
+const STEP_LABEL = { getChat: 'channel খোঁজা (getChat)', getFile: 'sync file-এর ঠিকানা নেওয়া (getFile)',
+  download: 'sync file নামানো (download)', parse: 'sync file পড়া (parse)',
+  'text-chunks': 'backup তালিকা পড়া (text-chunks)', getUpdates: 'channel-এর সাম্প্রতিক post খোঁজা (getUpdates)',
+  getMe: 'bot check (getMe)' };
 function isStandalone() {
   return !!(window.navigator.standalone ||
     (window.matchMedia && matchMedia('(display-mode: standalone)').matches) ||
@@ -206,12 +229,17 @@ async function tgOnce(method, params, timeoutMs = 30000) {
       body: JSON.stringify(params || {}), signal: ctrl.signal,
     });
   } catch (e) {
-    throw new Error(e.name === 'AbortError'
+    throw stepError(method, e, e.name === 'AbortError'
       ? 'Internet খুব ধীর, সময় শেষ হয়ে গেছে। আবার চেষ্টা করুন।'
-      : 'Internet connection পাওয়া যাচ্ছে না। আবার চেষ্টা করুন।');
+      : 'Telegram-এর সাথে যোগাযোগ হয়নি। Internet দেখে আবার চেষ্টা করুন।');
   } finally { clearTimeout(timer); }
   const data = await res.json().catch(() => null);
-  if (!data || !data.ok) throw tgError(data, res.status);
+  if (!data || !data.ok) {
+    const e = tgError(data, res.status);
+    e.step = method;
+    e.rawMessage = cleanErrText((data && data.description) || ('HTTP ' + res.status));
+    throw e;
+  }
   return data.result;
 }
 /* Multipart upload with progress (XHR — fetch has no upload progress).
@@ -248,25 +276,76 @@ async function tgFileUrl(fileId) {
    {state:'none'} only when getChat succeeded and there is definitely no
    Drive index pinned. Any read/network failure THROWS — callers must
    never treat a failed read as "empty drive" (that clobbered data). */
+/* Download the index document text. Safari (iOS home-screen app) can
+   fail this fetch even when Bot API methods work, so try three
+   mechanics in turn: fetch no-store, fetch default cache, then XHR.
+   Never a third-party proxy — the URL contains the bot token. */
+async function downloadTextOnce(url, mode) {
+  if (mode === 2) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url);
+      xhr.responseType = 'text';
+      xhr.timeout = 120000;
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.responseText);
+        else reject(stepError('download', new Error('HTTP ' + xhr.status),
+          'Sync file নামানো যাচ্ছে না (HTTP ' + xhr.status + ')। আবার চেষ্টা করুন।'));
+      };
+      xhr.onerror = () => reject(stepError('download', new Error('XHR error'),
+        'Sync file নামানো যায়নি (download আটকে গেছে)। আবার চেষ্টা করুন।'));
+      xhr.ontimeout = () => reject(stepError('download', new Error('XHR timeout'),
+        'Sync file নামাতে সময় শেষ হয়ে গেছে। Internet দেখে আবার চেষ্টা করুন।'));
+      xhr.send();
+    });
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 120000);
+  let res;
+  try {
+    res = await fetch(url, mode === 0
+      ? { signal: ctrl.signal, cache: 'no-store' }
+      : { signal: ctrl.signal });
+  } catch (e) {
+    throw stepError('download', e, e.name === 'AbortError'
+      ? 'Sync file নামাতে সময় শেষ হয়ে গেছে। Internet দেখে আবার চেষ্টা করুন।'
+      : 'Sync file নামানো যায়নি (download আটকে গেছে)। আবার চেষ্টা করুন।');
+  } finally { clearTimeout(timer); }
+  if (!res.ok)
+    throw stepError('download', new Error('HTTP ' + res.status),
+      'Sync file নামানো যাচ্ছে না (HTTP ' + res.status + ')। আবার চেষ্টা করুন।');
+  try { return await res.text(); }
+  catch (e) {
+    throw stepError('download', e,
+      'Sync file নামানো যায়নি (download মাঝপথে থেমে গেছে)। আবার চেষ্টা করুন।');
+  }
+}
 async function downloadIndexDoc(fileId) {
   let lastErr = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const attemptErrors = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const f = await tg('getFile', { file_id: fileId }, 90000);
       const url = `https://api.telegram.org/file/bot${settings.token}/${f.file_path}`;
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 120000);
-      let res;
-      try { res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' }); }
-      catch { throw new Error('Internet খুব ধীর, তালিকা নামানো যায়নি। আবার চেষ্টা করুন।'); }
-      finally { clearTimeout(timer); }
-      if (!res.ok) throw new Error('Sync file নামানো যাচ্ছে না (HTTP ' + res.status + ')। আবার চেষ্টা করুন।');
-      const data = await res.json().catch(() => null);
+      const text = await downloadTextOnce(url, attempt);
+      let data = null;
+      try { data = JSON.parse(text); } catch (e) {
+        throw stepError('parse', e, 'Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
+      }
       const idx = normalizeIndex(data);
-      if (!idx) throw new Error('Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
+      if (!idx)
+        throw stepError('parse', new Error('index shape invalid'),
+          'Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
       return idx;
-    } catch (e) { lastErr = e; if (attempt === 0) await sleep(1500); }
+    } catch (e) {
+      lastErr = e;
+      attemptErrors.push(['fetch', 'fetch', 'XHR'][attempt] + ': ' +
+        cleanErrText(((e.rawName ? e.rawName + ' ' : '') + (e.rawMessage || e.message))));
+      saveDiag({ downloadAttempt: attempt + 1, ...diagFromError(e) });
+      if (attempt < 2) await sleep(1500);
+    }
   }
+  if (lastErr) lastErr.rawMessage = attemptErrors.join(' | ');
   throw lastErr;
 }
 /* ---- Text-chunk index fallback ----
@@ -309,14 +388,17 @@ async function readIndexTextChunks(manifest) {
     const text = fwd.text || '';
     tg('deleteMessage', { chat_id: settings.chatId, message_id: fwd.message_id }, 30000, () => {}).catch(() => {});
     const nl = text.indexOf('\n');
-    if (!text.startsWith('TDIDX1') || nl < 0) throw new Error('Sync-এর backup অংশ পড়া যায়নি।');
+    if (!text.startsWith('TDIDX1') || nl < 0) throw stepError('text-chunks', new Error('chunk header missing'), 'Sync-এর backup অংশ পড়া যায়নি।');
     parts.push(text.slice(nl + 1));
     await sleep(400);
   }
   const json = b64decodeUtf8(parts.join(''));
-  if (idxHash(json) !== manifest.hash) throw new Error('Sync-এর backup অংশ মিলছে না।');
-  const idx = normalizeIndex(JSON.parse(json));
-  if (!idx) throw new Error('Sync-এর backup অংশ পড়া যায়নি।');
+  if (idxHash(json) !== manifest.hash) throw stepError('text-chunks', new Error('chunk hash mismatch'), 'Sync-এর backup অংশ মিলছে না।');
+  let idx = null;
+  try { idx = normalizeIndex(JSON.parse(json)); } catch (e) {
+    throw stepError('text-chunks', e, 'Sync-এর backup অংশ পড়া যায়নি।');
+  }
+  if (!idx) throw stepError('text-chunks', new Error('chunk index invalid'), 'Sync-এর backup অংশ পড়া যায়নি।');
   return idx;
 }
 /* Write/refresh text chunks for `json`; returns manifest string or null.
@@ -361,15 +443,32 @@ async function fetchRemoteIndex() {
   }
   saveDiag({ pinnedFound: true });
   const manifest = parseIndexManifest(pinned.caption);
+  let chunkErr = null;
+  if (manifest) {
+    // Text chunks are the PRIMARY read path when present: they use only
+    // Bot API methods, so they work even where the /file/ download
+    // fetch is blocked (iOS Safari home-screen app).
+    try {
+      const idx = await readIndexTextChunks(manifest);
+      saveDiag({ indexVia: 'text-chunks', pinnedFiles: idx.files.length });
+      return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type, manifest };
+    } catch (e) { chunkErr = e; saveDiag(diagFromError(e)); }
+  }
   try {
     const idx = await downloadIndexDoc(pinned.document.file_id);
     saveDiag({ indexVia: 'document', pinnedFiles: idx.files.length });
     return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type, manifest };
   } catch (docErr) {
-    if (!manifest) throw docErr;
-    const idx = await readIndexTextChunks(manifest); // Bot-API-only fallback
-    saveDiag({ indexVia: 'text-chunks', pinnedFiles: idx.files.length });
-    return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type, manifest };
+    // Tag it so sync can auto-heal via recovery scan instead of just
+    // erroring (the v2.2 iOS screenshot: pinned found, download failed,
+    // no manifest yet because no v2.2 device had written a new index).
+    docErr.indexDownloadFailed = true;
+    docErr.pinnedMsgId = pinned.message_id;
+    docErr.manifest = manifest;
+    if (chunkErr) docErr.rawMessage = cleanErrText(
+      (docErr.rawMessage || '') + ' | chunks: ' + (chunkErr.rawMessage || chunkErr.message));
+    saveDiag(diagFromError(docErr));
+    throw docErr;
   }
 }
 function mergeIndex(local, remote) {
@@ -387,12 +486,97 @@ function mergeIndex(local, remote) {
     folders: [...folders.values()], files: [...files.values()],
     deletedIds: [...deleted].slice(-500), backupMsgIds: backups };
 }
+/* Scan recent updates for Drive posts missing from the index and import
+   them (files incl. complete chunked groups, links, notes). Returns how
+   many entries were added. Bot API has no channel history and bots may
+   not see their own posts, so this is a healing path, not a guarantee. */
+async function scanUpdatesForDrivePosts() {
+  const updates = await tg('getUpdates', { limit: 100, timeout: 0 }, 60000, () => {});
+  const knownMsg = new Set();
+  for (const f of index.files) {
+    if (f.messageId) knownMsg.add(f.messageId);
+    for (const p of (f.parts || [])) if (p.messageId) knownMsg.add(p.messageId);
+  }
+  const partGroups = new Map();
+  let added = 0;
+  const folderByName = (name) => {
+    let folder = index.folders.find(f => f.name === name);
+    if (!folder) {
+      folder = { id: uid(), name: name || 'Documents', builtin: false };
+      index.folders.push(folder);
+    }
+    return folder;
+  };
+  for (const u of updates) {
+    const m = u.channel_post || u.message;
+    if (!m || String(m.chat.id) !== String(settings.chatId)) continue;
+    if (knownMsg.has(m.message_id)) continue;
+    const date = (m.date || 0) * 1000 || Date.now();
+    const text = m.text || '';
+    if (text.startsWith('🔗 ') || text.startsWith('📝 ')) {
+      const lines = text.split('\n');
+      const folder = folderByName(lines[0].replace(/^[🔗📝]\s*/, '').trim());
+      const isLink = text.startsWith('🔗 ');
+      index.files.push({ id: uid(), kind: isLink ? 'link' : 'note',
+        name: (lines[1] || (isLink ? 'Link' : 'Note')).trim(), folderId: folder.id,
+        url: isLink ? (lines[2] || '').trim() : '',
+        text: isLink ? '' : lines.slice(2).join('\n').trim(),
+        size: 0, mime: '', date, fileId: '', messageId: m.message_id,
+        fav: false, chunked: false });
+      added++;
+      continue;
+    }
+    const cap = m.caption || '';
+    if (!cap.startsWith('📁')) continue;
+    const doc = m.document || (m.photo ? m.photo[m.photo.length - 1] : null) || m.video || m.audio;
+    if (!doc || doc.file_name === INDEX_NAME) continue;
+    const lines = cap.split('\n').map(x => x.trim());
+    const folder = folderByName(lines[0].replace(/^📁\s*/, ''));
+    const fileName = lines[1] || doc.file_name || 'ফাইল';
+    const partMatch = (lines[2] || '').match(/Part (\d+)\/(\d+)\s*•\s*(\S+)/);
+    if (partMatch) {
+      const key = partMatch[3];
+      if (!partGroups.has(key)) partGroups.set(key,
+        { name: fileName, folderId: folder.id, total: Number(partMatch[2]), parts: [], date });
+      partGroups.get(key).parts.push({ i: Number(partMatch[1]) - 1,
+        fileId: doc.file_id, messageId: m.message_id, size: doc.file_size || 0 });
+    } else {
+      index.files.push({ id: uid(), name: fileName, folderId: folder.id,
+        size: doc.file_size || 0, mime: doc.mime_type || '', date,
+        fileId: doc.file_id, messageId: m.message_id, fav: false, chunked: false });
+      added++;
+    }
+  }
+  for (const g of partGroups.values()) {
+    if (g.parts.length !== g.total) continue; // incomplete — skip
+    g.parts.sort((a, b) => a.i - b.i);
+    index.files.push({ id: uid(), name: g.name, folderId: g.folderId,
+      size: g.parts.reduce((sum, p) => sum + p.size, 0), mime: '',
+      date: g.date, fileId: g.parts[0].fileId,
+      messageId: g.parts[0].messageId, fav: false, chunked: true, parts: g.parts });
+    added++;
+  }
+  return added;
+}
+async function ensureBotUsername() {
+  if (settings.botUsername) return;
+  try {
+    const me = await tg('getMe', {}, 60000, () => {});
+    if (me.username) {
+      settings.botUsername = me.username;
+      localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
+      saveDiag({ botUsername: me.username });
+    }
+  } catch { /* diagnostics only — never block sync */ }
+}
 /* Auto-sync on open + on connect, with backoff for slow connections.
    Same bot + same channel on any device => previous data comes back. */
 async function syncFromChannel(silent) {
   if (!settings.token || !settings.chatId) return;
   syncState = 'syncing'; syncError = ''; render();
+  ensureBotUsername();
   let lastErr = null;
+  let healTried = false;
   for (const wait of [0, 2000, 5000, 12000]) {
     if (wait) await sleep(wait);
     try {
@@ -408,27 +592,75 @@ async function syncFromChannel(silent) {
       }
       cacheIndex();
       syncState = 'ok'; lastSyncAt = Date.now();
-      saveDiag({ syncOk: true, fileCount: index.files.length, lastError: '' }); render();
+      saveDiag({ syncOk: true, fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
+      render();
       if (!silent) toast(remote.state === 'found'
         ? 'সব device-এর ফাইল sync হয়ে গেছে ✓'
         : 'এখনো কোনো sync file নেই — প্রথম upload-এর পর তৈরি হবে।');
       return;
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      lastErr = e;
+      saveDiag({ syncOk: false, ...diagFromError(e), fileCount: index.files.length });
+      if (e.indexDownloadFailed && !healTried) {
+        // Pinned index exists but its document won't download on this
+        // device (iOS screenshot case) and there is no text-chunk
+        // manifest yet. Don't just error: auto-heal by scanning recent
+        // channel posts, and if entries come back, write a fresh index
+        // (document + text chunks + manifest) so every device heals.
+        // The old pinned index message is kept as a backup, never lost.
+        healTried = true;
+        try {
+          setStatus('তালিকা নামানো যায়নি — channel থেকে আগের ফাইল খুঁজছি…');
+          const recovered = await scanUpdatesForDrivePosts();
+          if (recovered > 0) {
+            indexMsgId = e.pinnedMsgId || indexMsgId;
+            if (indexMsgId) localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
+            await pushIndex({ skipRemoteRead: true, oldIndexMsgId: e.pinnedMsgId,
+              manifest: e.manifest || null });
+            cacheIndex();
+            syncState = 'ok'; lastSyncAt = Date.now();
+            saveDiag({ syncOk: true, indexVia: 'recovery-scan', recovered,
+              fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
+            render();
+            toast(`✅ আগের ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`, 6000);
+            return;
+          }
+          lastErr = stepError(e.step || 'download', new Error(e.rawMessage || e.message),
+            'তালিকা নামানো যায়নি, আর channel-এর সাম্প্রতিক post থেকেও আগের ফাইল পাওয়া যায়নি। ' +
+            'ফাইলগুলো channel-এই আছে। Android app থেকে একবার app খুললে তালিকা ঠিক হয়ে যাবে, ' +
+            'অথবা Settings-এর "আগের ফাইল ফিরিয়ে আনুন" চাপুন।');
+          lastErr.indexDownloadFailed = true;
+          break; // download mechanics already retried — don't loop 4x
+        } catch (healErr) {
+          lastErr = healErr.indexDownloadFailed ? healErr : stepError(
+            healErr.step || 'getUpdates', healErr,
+            'তালিকা নামানো যায়নি, আগের ফাইল খোঁজাও হয়নি। Internet দেখে আবার sync চাপুন।');
+          break;
+        }
+      }
+      if (e.indexDownloadFailed) break;
+    }
   }
   syncState = 'error'; syncError = lastErr ? lastErr.message : '';
-  saveDiag({ syncOk: false, lastError: syncError, fileCount: index.files.length });
+  saveDiag({ syncOk: false, ...diagFromError(lastErr), fileCount: index.files.length });
   render();
   throw lastErr || new Error('Sync হয়নি। আবার চেষ্টা করুন।');
 }
 /* Re-read, merge, then send + pin the new index. Old index messages are
    kept as backups (unpinned, not deleted). If the pinned index cannot
    be READ, the write is aborted — never clobber what we couldn't read. */
-async function pushIndex() {
-  let remote;
-  try { remote = await fetchRemoteIndex(); }
-  catch (e) {
-    throw new Error('আগের তালিকা পড়া যায়নি বলে save বন্ধ রাখা হয়েছে, ' +
-      'যাতে আগের ফাইল হারিয়ে না যায়। Internet দেখে ⟳ sync চাপুন। (' + e.message + ')');
+async function pushIndex(opts = {}) {
+  let remote = { state: 'none', manifest: opts.manifest || null };
+  if (!opts.skipRemoteRead) {
+    try { remote = await fetchRemoteIndex(); }
+    catch (e) {
+      throw new Error('আগের তালিকা পড়া যায়নি বলে save বন্ধ রাখা হয়েছে, ' +
+        'যাতে আগের ফাইল হারিয়ে না যায়। Internet দেখে ⟳ sync চাপুন। (' + e.message + ')');
+    }
+  } else if (opts.oldIndexMsgId) {
+    // Healing write after recovery scan: the unreadable pinned index
+    // message becomes a recorded backup (kept, unpinned), never deleted.
+    indexMsgId = opts.oldIndexMsgId;
   }
   if (remote.state === 'found') {
     const merged = mergeIndex(index, remote.index);
@@ -475,16 +707,23 @@ async function recoverFiles() {
   if (!settings.token || !settings.chatId)
     return setStatus('আগে Settings-এ bot token বসিয়ে channel connect করুন।', true);
   setStatus('আগের ফাইল খুঁজছি… একটু অপেক্ষা করুন।');
+  ensureBotUsername();
   const before = index.files.length;
+  let remoteFailed = null;
   try {
-    const remote = await fetchRemoteIndex();
-    if (remote.state === 'found') {
+    let remote = null;
+    try {
+      remote = await fetchRemoteIndex();
+    } catch (e) {
+      if (!e.indexDownloadFailed) throw e;
+      remoteFailed = e; // pinned document won't download — scan still can heal
+    }
+    if (remote && remote.state === 'found') {
       index = mergeIndex(index, remote.index);
       indexMsgId = remote.msgId;
       localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
     }
     const backupIds = [...new Set([...(index.backupMsgIds || []),
-      ...(indexMsgId ? [] : []),
       Number(localStorage.getItem(LS_INDEX_MSG) || 0)])]
       .filter(id => id && id !== indexMsgId);
     for (const bid of backupIds) {
@@ -499,58 +738,32 @@ async function recoverFiles() {
       } catch { /* backup gone or unreadable — keep going */ }
       await sleep(600);
     }
-    // Scan recent updates for Drive posts not in the index.
-    try {
-      const updates = await tg('getUpdates', { limit: 100, timeout: 0 }, 60000, () => {});
-      const knownMsg = new Set(index.files.map(f => f.messageId));
-      const partGroups = new Map();
-      for (const u of updates) {
-        const m = u.channel_post || u.message;
-        if (!m || String(m.chat.id) !== String(settings.chatId)) continue;
-        const cap = m.caption || '';
-        if (!cap.startsWith('📁')) continue;
-        const doc = m.document || (m.photo ? m.photo[m.photo.length - 1] : null) || m.video || m.audio;
-        if (!doc || (doc.file_name === INDEX_NAME)) continue;
-        if (knownMsg.has(m.message_id)) continue;
-        const lines = cap.split('\n').map(x => x.trim());
-        const folderName = lines[0].replace(/^📁\s*/, '');
-        const fileName = lines[1] || doc.file_name || 'ফাইল';
-        let folder = index.folders.find(f => f.name === folderName);
-        if (!folder) { folder = { id: uid(), name: folderName || 'Documents', builtin: false }; index.folders.push(folder); }
-        const partMatch = (lines[2] || '').match(/Part (\d+)\/(\d+)\s*•\s*(\S+)/);
-        if (partMatch) {
-          const key = partMatch[3];
-          if (!partGroups.has(key)) partGroups.set(key,
-            { name: fileName, folderId: folder.id, total: Number(partMatch[2]), parts: [], date: (m.date || 0) * 1000 });
-          partGroups.get(key).parts.push({ i: Number(partMatch[1]) - 1,
-            fileId: doc.file_id, messageId: m.message_id, size: doc.file_size || 0 });
-        } else {
-          index.files.push({ id: uid(), name: fileName, folderId: folder.id,
-            size: doc.file_size || 0, mime: doc.mime_type || '',
-            date: (m.date || 0) * 1000 || Date.now(),
-            fileId: doc.file_id, messageId: m.message_id, fav: false, chunked: false });
-        }
-      }
-      for (const g of partGroups.values()) {
-        if (g.parts.length !== g.total) continue; // incomplete — skip
-        g.parts.sort((a, b) => a.i - b.i);
-        index.files.push({ id: uid(), name: g.name, folderId: g.folderId,
-          size: g.parts.reduce((sum, p) => sum + p.size, 0), mime: '',
-          date: g.date || Date.now(), fileId: g.parts[0].fileId,
-          messageId: g.parts[0].messageId, fav: false, chunked: true, parts: g.parts });
-      }
-    } catch { /* updates scan is best-effort */ }
+    try { await scanUpdatesForDrivePosts(); }
+    catch (e) { saveDiag(diagFromError(e)); }
     cacheIndex(); render();
     const recovered = index.files.length - before;
-    await pushIndex();
+    if (index.files.length) {
+      if (remoteFailed) {
+        indexMsgId = remoteFailed.pinnedMsgId || indexMsgId;
+        await pushIndex({ skipRemoteRead: true,
+          oldIndexMsgId: remoteFailed.pinnedMsgId, manifest: remoteFailed.manifest || null });
+      } else {
+        await pushIndex();
+      }
+    }
     cacheIndex(); render();
     syncState = 'ok';
+    saveDiag({ syncOk: true, indexVia: remoteFailed ? 'recovery-scan' : (diag.indexVia || ''),
+      recovered, fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
     setStatus(recovered > 0
       ? `✅ ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`
       : `খোঁজা শেষ। এখন মোট ${index.files.length} ফাইল আছে। ` +
         'Bot channel-এর পুরনো ইতিহাস পড়তে পারে না, তাই তালিকার বাইরের খুব পুরনো ফাইল ' +
         'automatic ফিরে নাও আসতে পারে — ফাইলগুলো channel-এই আছে।');
-  } catch (e) { setStatus('ফিরিয়ে আনা যায়নি: ' + e.message, true); }
+  } catch (e) {
+    saveDiag({ syncOk: false, ...diagFromError(e) });
+    setStatus('ফিরিয়ে আনা যায়নি: ' + e.message, true);
+  }
 }
 
 /* ---------------- UI ---------------- */
@@ -712,7 +925,9 @@ function renderSettings(v) {
       : diag.pinnedFound === false ? 'পাওয়া যায়নি ✗' : 'এখনো check হয়নি'}</b><br>
     এখন ফাইল: <b>${index.files.length}টা</b><br>
     শেষ sync: <b>${diag.syncOk === true ? 'সফল ✓' : diag.syncOk === false ? 'হয়নি ✗' : 'এখনো হয়নি'}</b>
-    ${diag.lastError ? `<br>সমস্যা: <b>${esc(diag.lastError)}</b>` : ''}</p>
+    ${diag.lastError ? `<br>সমস্যা: <b>${esc(diag.lastError)}</b>` : ''}
+    ${diag.lastStep ? `<br>কোন ধাপে আটকেছে: <b>${esc(STEP_LABEL[diag.lastStep] || diag.lastStep)}</b>` : ''}
+    ${diag.lastRawError ? `<br>আসল error: <b>${esc(diag.lastRawError)}</b>` : ''}</p>
     <button class="btn secondary" id="diagCopy">📋 এই খবর copy করুন</button>
     <button class="btn secondary" id="updateBtn">🔄 নতুন version আছে কিনা দেখুন</button>
   </div>
@@ -758,7 +973,9 @@ function renderSettings(v) {
       'তালিকা এসেছে: ' + (diag.indexVia || '—'),
       'ফাইল: ' + index.files.length + 'টা',
       'শেষ sync: ' + (diag.syncOk === true ? 'সফল' : diag.syncOk === false ? 'হয়নি' : 'হয়নি এখনো'),
-      diag.lastError ? 'সমস্যা: ' + diag.lastError : ''].filter(Boolean).join('\n');
+      diag.lastError ? 'সমস্যা: ' + diag.lastError : '',
+      diag.lastStep ? 'কোন ধাপে আটকেছে: ' + (STEP_LABEL[diag.lastStep] || diag.lastStep) : '',
+      diag.lastRawError ? 'আসল error: ' + diag.lastRawError : ''].filter(Boolean).join('\n');
     try { await navigator.clipboard.writeText(text); toast('Copy হয়েছে — chat-এ paste করে পাঠান।'); }
     catch { toast(text, 9000); }
   };

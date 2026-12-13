@@ -139,3 +139,17 @@ Channel-এর pin করা তালিকা আর backup থেকে ফ�
 - Sync না হলে Settings-এর **"Sync-এর খবর"** অংশটা screenshot পাঠান
   বা **copy** করে পাঠান — ওখানেই বোঝা যাবে কোথায় আটকাচ্ছে
   (token আছে কিনা, কোন channel, pin করা file পাওয়া গেছে কিনা)।
+
+## v2.3 — iPhone-এ তালিকা না নামলে নিজে নিজে ঠিক হবে
+
+iPhone-এ pin করা sync file-টা নামানো না গেলে app আর শুধু error দেখিয়ে
+থামবে না — নিজে থেকে channel-এর সাম্প্রতিক post খুঁজে আগের ফাইলগুলো
+ফিরিয়ে আনবে, আর নতুন তালিকা এমনভাবে save করবে যাতে পরের বার
+Android/iPhone দুটোতেই ঠিকমতো sync হয়।
+
+Settings-এর **"Sync-এর খবর"**-এ এখন কোন ধাপে আটকেছে আর আসল error-টাও
+লেখা থাকবে — screenshot পাঠালেই বোঝা যাবে।
+
+**Update পেতে:** iPhone-এ home screen-এর Telegram Drive খুলুন, ওপরে
+"নতুন version এসেছে" এলে tap করুন, না এলে app বন্ধ করে আবার খুলুন।
+Settings-এর About-এ **v2.3** লেখা থাকলেই নতুন version চলছে।
