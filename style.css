@@ -55,7 +55,7 @@ body.light #bottomNav{background:rgba(255,255,255,.92)}
 .card p,.card li{font-size:14px;line-height:1.65;color:var(--muted);font-weight:600}
 .card ol{padding-left:20px;margin:6px 0}
 label.lbl{display:block;font-size:14px;font-weight:800;margin:14px 0 6px}
-input.txt,select.txt{width:100%;padding:12px 14px;border-radius:14px;border:1px solid var(--border);background:var(--input);color:var(--text);font-size:15px;outline:none;font-family:inherit}
+input.txt,select.txt,textarea.txt{width:100%;padding:12px 14px;border-radius:14px;border:1px solid var(--border);background:var(--input);color:var(--text);font-size:15px;outline:none;font-family:inherit}
 .btn{display:block;width:100%;padding:14px;border:0;border-radius:16px;font-size:16px;font-weight:900;cursor:pointer;margin-top:12px;font-family:inherit;background:linear-gradient(90deg,var(--accent1),var(--accent2));color:#0b1026}
 .btn.secondary{background:var(--card);color:var(--text);border:1px solid var(--border)}
 .btn.danger{background:rgba(244,63,94,.16);color:#fb7185;border:1px solid rgba(244,63,94,.45)}
@@ -74,3 +74,4 @@ input.txt,select.txt{width:100%;padding:12px 14px;border-radius:14px;border:1px 
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(96px + env(safe-area-inset-bottom));background:#111a3a;color:#eef2ff;border:1px solid rgba(163,230,53,.5);padding:12px 18px;border-radius:99px;font-weight:800;font-size:14px;z-index:60;max-width:92%;text-align:center;box-shadow:0 10px 26px rgba(0,0,0,.4)}
 .warn{border-color:rgba(245,158,11,.55)!important;background:rgba(245,158,11,.12)!important}
 .warn h3{color:#f59e0b}
+.queue-bar{display:block;width:100%;margin-top:12px;padding:12px 14px;border-radius:14px;border:1px solid rgba(163,230,53,.5);background:linear-gradient(90deg,rgba(34,211,238,.18),rgba(163,230,53,.16));color:var(--text);font:inherit;font-size:14px;font-weight:800;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

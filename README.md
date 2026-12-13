@@ -37,9 +37,58 @@ Home screen-এ **Telegram Drive** icon এসে যাবে, সাধার�
 
 ব্যস! এবার **+** বাটনে tap করে ফাইল upload করুন।
 
+## Link আর Note (project অনুযায়ী সাজানো)
+গুরুত্বপূর্ণ link, নথি বা note project folder অনুযায়ী Telegram-এই save রাখা যায় —
+বারবার GitHub-এ ঢুকে link খুঁজতে হবে না।
+
+- App-এ **+** বাটনে tap করুন → **🔗 Link যোগ করুন** বা **📝 Note যোগ করুন**
+- নাম, link/note লিখে **কোন project folder-এ** রাখবেন বেছে নিন (নতুন project
+  হলে আগে Folders থেকে ওই নামে folder বানিয়ে নিন)
+- Save চাপলেই link/note-টা **Telegram channel-এ message হিসেবে save** হবে,
+  আর folder-এ card হিসেবে দেখাবে — Android ও iPhone দুটোতেই
+- Card-এ tap করলে link খোলা, **Copy**, **Share**, **Edit** করা যাবে;
+  ⋮ menu থেকে Favourite, অন্য folder-এ নেওয়া, Delete-ও হয়
+- ওপরের search-এ নাম, link বা note-এর লেখা দিয়েই খুঁজে পাওয়া যাবে
+
+**Android-এ আরো সহজ:** Chrome/GitHub/যেকোনো app থেকে link-এ **Share** চেপে
+**Telegram Drive** বেছে নিলেই app খুলে link-টা বসানো থাকবে — শুধু folder
+বেছে Save চাপলেই হয়ে যাবে।
+
+**iPhone-এ:** Safari app-এ share menu থেকে সরাসরি পাঠানোর ব্যবস্থা Apple দেয়
+না। Link-টা **copy** করে Telegram Drive খুলুন → **+** → **🔗 Link যোগ করুন**
+→ **"Copy করা link বসান"** বাটন চাপুন → folder বেছে Save।
+
+
+## বড় ফাইল (2GB ভিডিওও চলবে)
+Telegram bot একবারে **50MB**-এর বেশি নেয় না, আর download-এর সময় একবারে
+**20MB**-এর বেশি দেয় না। তাই বড় ফাইল app নিজে **19MB করে অংশে ভাগ করে**
+upload করে, আর download-এর সময় অংশগুলো আবার **জোড়া লাগিয়ে পুরো ফাইলটাই**
+দিয়ে দেয়। যেমন 2GB ভিডিও মানে প্রায় **108টা অংশ** — সময় লাগবে আপনার
+internet-এর গতির ওপর। Folder-এ ফাইলটা **একটাই** দেখাবে, অংশগুলো শুধু
+channel-এর ভেতরে থাকে (channel-এ "Part 3/108" লেখা দেখলে ভয় পাবেন না)।
+মাঝপথে internet গেলে বা app বন্ধ হলে, আবার **একই ফাইল বেছে নিলেই**
+যে অংশগুলো আগেই গেছে সেগুলো বাদ দিয়ে বাকি অংশ থেকে শুরু হবে।
+
+একসাথে অনেক ফাইল দিলে একটা একটা করে যাবে, আর Telegram "একটু অপেক্ষা করো"
+বললে (Too Many Requests) app নিজে অপেক্ষা করে আবার চেষ্টা করবে — আপনার
+কিছু করতে হবে না।
+
+## Background upload (app থেকে বের হয়ে গেলেও)
+- **Android app (APK):** upload শুরু করে অন্য app-এ গেলেও, **screen বন্ধ
+  করলেও upload চলতে থাকবে** — ওপরে notification-এ ফাইলের নাম আর progress
+  দেখা যাবে। তবে app-টা **recent থেকে swipe করে পুরোপুরি বন্ধ** করলে বা
+  phone restart হলে upload থেমে যাবে; তখন app খুলে একই ফাইল আবার বেছে
+  নিলে বাকি অংশ থেকে শুরু হবে। কিছু phone-এর battery saver জোর করে app
+  বন্ধ করে দিতে পারে — সেক্ষেত্রে Telegram Drive-কে battery optimization
+  থেকে বাদ দিয়ে রাখুন।
+- **iPhone (Safari app):** Apple-এর নিয়মে app বন্ধ করলে upload চলতে পারে
+  না — এটা কোনো app-ই পারে না। বড় ফাইলের সময় app-টা **খোলা রাখুন**
+  (upload-এর সময় screen জেগে থাকবে)। মাঝপথে থামলে আবার একই ফাইল বেছে
+  নিলে বাকি অংশ থেকে শুরু হবে।
+- **Android Chrome (PWA):** app খোলা বা minimized থাকলে upload চলবে;
+  পুরোপুরি বন্ধ করলে থামবে, আবার খুলে একই ফাইল বেছে নিলে resume হবে।
+
 ## জানা দরকার
-- একটা ফাইল **সর্বোচ্চ 50MB** পর্যন্ত upload করা যাবে (Telegram bot-এর সীমা)
-- 20MB-এর বড় ফাইল app থেকে download নাও হতে পারে — Telegram channel থেকে সরাসরি নামিয়ে নিন
 - Channel-এ pin করা **sync file**-টা delete করবেন না — ওতেই সব folder-এর তালিকা থাকে
 - Token কাউকে দেবেন না, GitHub-এও তুলবেন না — token শুধু আপনার phone-এর app-এই থাকে
 - আগের Muse web app দিয়ে upload করা ফাইল এই app-এর তালিকায় আসবে না
@@ -50,7 +99,8 @@ Home screen-এ **Telegram Drive** icon এসে যাবে, সাধার�
 `android/build-apk.sh` চালালে debug-signed `TelegramDrive.apk` তৈরি হয়,
 যেটা phone-এ সরাসরি install করা যায় (Play Store-এর জন্য নয়)।
 APK-টাও একই Telegram sync ব্যবহার করে, তাই iPhone-এর app-এর সাথে
-একই folder দেখায়।
+একই folder দেখায়। APK-তে background upload (notification সহ) আর বড়
+ফাইল সরাসরি **Downloads** folder-এ streaming download-এর সুবিধা আছে।
 
 ## Files
 - `index.html`, `style.css`, `app.js` — পুরো app (কোনো library লাগে না)

@@ -17,7 +17,7 @@ trap 'rm -rf "$WORK"' EXIT
 # Bundle the PWA shell as app assets (same code as GitHub Pages / iOS).
 mkdir -p "$WORK/assets/icons"
 cp "$ROOT/index.html" "$ROOT/style.css" "$ROOT/app.js" "$ROOT/manifest.webmanifest" "$ROOT/sw.js" "$WORK/assets/"
-cp "$ROOT/icons/"*.png "$WORK/assets/icons/"
+cp "$ROOT/icons/"*.png "$ROOT/icons/icon.svg" "$WORK/assets/icons/"
 
 "$BT/aapt2" compile --dir res -o "$WORK/res.zip"
 "$BT/aapt2" link -o "$WORK/app-unsigned.apk" -I "$ANDROID_JAR" \

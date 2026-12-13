@@ -11,7 +11,12 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebViewClient;
+import org.json.JSONObject;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Build;
 
 /**
  * Thin native shell around the bundled Telegram Drive web app.
@@ -22,6 +27,8 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
+    private String pendingSharedText = null;
+    private boolean pageLoaded = false;
     private static final int FILE_REQ = 1001;
 
     @Override
@@ -40,7 +47,14 @@ public class MainActivity extends Activity {
         s.setMediaPlaybackRequiresUserGesture(false);
         CookieManager.getInstance().setAcceptCookie(true);
 
+        pendingSharedText = sharedTextFrom(getIntent());
+
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                pageLoaded = true;
+                deliverSharedText();
+            }
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri url = req.getUrl();
@@ -79,11 +93,46 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) { }
         });
 
+        // Native bridge used by the JS for background upload keep-alive
+        // and streaming chunked downloads to Downloads.
+        web.addJavascriptInterface(new DriveBridge(this), "AndroidDrive");
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2001);
+        }
+
         if (savedInstanceState == null) {
             web.loadUrl("file:///android_asset/index.html");
         } else {
             web.restoreState(savedInstanceState);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String shared = sharedTextFrom(intent);
+        if (shared != null) {
+            pendingSharedText = shared;
+            deliverSharedText();
+        }
+    }
+
+    private String sharedTextFrom(Intent intent) {
+        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return null;
+        String text = intent.getStringExtra(Intent.EXTRA_TEXT);
+        String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        if (text == null) return null;
+        return subject != null && !subject.isEmpty() ? subject + " " + text : text;
+    }
+
+    private void deliverSharedText() {
+        if (!pageLoaded || pendingSharedText == null || web == null) return;
+        String js = "window.__tdSharedText && window.__tdSharedText("
+                + JSONObject.quote(pendingSharedText) + ")";
+        pendingSharedText = null;
+        web.evaluateJavascript(js, null);
     }
 
     @Override
@@ -102,6 +151,60 @@ public class MainActivity extends Activity {
             }
             fileCallback.onReceiveValue(result);
             fileCallback = null;
+        }
+    }
+
+    /** JS <-> native bridge. Token/channel are mirrored into app-private
+     *  SharedPreferences so the download service can call Telegram. */
+    public static class DriveBridge {
+        private final Context ctx;
+        DriveBridge(Context ctx) { this.ctx = ctx.getApplicationContext(); }
+
+        @JavascriptInterface
+        public void saveCredentials(String token, String chatId) {
+            SharedPreferences prefs = ctx.getSharedPreferences("td", Context.MODE_PRIVATE);
+            prefs.edit().putString("token", token).putString("chatId", chatId).apply();
+        }
+
+        @JavascriptInterface
+        public void startUploadKeepAlive() {
+            Intent i = new Intent(ctx, UploadService.class);
+            i.setAction(UploadService.ACTION_START);
+            startServiceCompat(i);
+        }
+
+        @JavascriptInterface
+        public void updateUploadProgress(String name, int pct, String text) {
+            Intent i = new Intent(ctx, UploadService.class);
+            i.setAction(UploadService.ACTION_UPDATE);
+            i.putExtra("name", name);
+            i.putExtra("pct", pct);
+            i.putExtra("text", text);
+            try { ctx.startService(i); } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public void stopUploadKeepAlive() {
+            Intent i = new Intent(ctx, UploadService.class);
+            i.setAction(UploadService.ACTION_STOP);
+            try { ctx.startService(i); } catch (Exception ignored) { }
+        }
+
+        @JavascriptInterface
+        public void downloadParts(String name, String mime, String partsJson) {
+            Intent i = new Intent(ctx, UploadService.class);
+            i.setAction(UploadService.ACTION_DOWNLOAD);
+            i.putExtra("name", name);
+            i.putExtra("mime", mime);
+            i.putExtra("parts", partsJson);
+            startServiceCompat(i);
+        }
+
+        private void startServiceCompat(Intent i) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+                else ctx.startService(i);
+            } catch (Exception ignored) { }
         }
     }
 

@@ -1,6 +1,6 @@
 // Telegram Drive service worker — caches the app shell so it installs and
 // opens fast/offline. Telegram API calls are never cached.
-const CACHE = 'telegram-drive-v1';
+const CACHE = 'telegram-drive-v2';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon.svg'];
 
@@ -33,4 +33,14 @@ self.addEventListener('fetch', (e) => {
       return hit || net;
     })
   );
+});
+
+/* Background Sync (Android Chrome): nudge open pages to resume the
+   upload queue. The File objects live in the page, so this is a bonus
+   wake-up, not a guarantee — resume-after-repick covers the rest. */
+self.addEventListener('sync', (e) => {
+  if (e.tag === 'td-upload-queue') {
+    e.waitUntil(self.clients.matchAll({ includeUncontrolled: true }).then((cs) =>
+      cs.forEach((c) => c.postMessage({ type: 'td-sync-queue' }))));
+  }
 });
