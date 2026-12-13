@@ -9,6 +9,8 @@ const $ = (s) => document.querySelector(s);
 const LS_SETTINGS = 'td_settings_v1';
 const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
+const LS_INDEX_CACHE = 'td_index_cache_v1';
+const APP_VERSION = '2.1';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -29,7 +31,10 @@ const BUILTIN = [
 ];
 
 let settings = loadJSON(LS_SETTINGS, { token: '', chatId: '', chatTitle: '' });
-let index = freshIndex();       // {version, updatedAt, folders, files, deletedIds}
+let index = loadCachedIndex();  // last known index, rendered instantly
+let syncState = 'idle';         // idle | syncing | ok | error
+let syncError = '';
+let lastSyncAt = 0;
 let indexMsgId = Number(localStorage.getItem(LS_INDEX_MSG) || 0) || null;
 let view = 'home';              // home | folders | fav | settings
 let currentFolder = null;       // folder id filter on home
@@ -52,6 +57,28 @@ function freshIndex() {
     files: [], deletedIds: [] };
 }
 function loadJSON(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch { return d; } }
+function normalizeIndex(data) {
+  if (!data || !Array.isArray(data.files) || !Array.isArray(data.folders)) return null;
+  data.deletedIds = Array.isArray(data.deletedIds) ? data.deletedIds : [];
+  data.backupMsgIds = Array.isArray(data.backupMsgIds) ? data.backupMsgIds : [];
+  for (const b of BUILTIN)
+    if (!data.folders.some(f => f.id === b.id)) data.folders.push({ id: b.id, name: b.name, builtin: true });
+  return data;
+}
+/* The index is cached on-device (per channel) so the drive renders
+   instantly on open and never flashes "0 files" while syncing. */
+function loadCachedIndex() {
+  const c = loadJSON(LS_INDEX_CACHE, null);
+  if (c && String(c.chatId || '') === String(settings.chatId || '')) {
+    const idx = normalizeIndex(c.index);
+    if (idx) return idx;
+  }
+  return freshIndex();
+}
+function cacheIndex() {
+  try { localStorage.setItem(LS_INDEX_CACHE,
+    JSON.stringify({ chatId: String(settings.chatId || ''), savedAt: Date.now(), index })); } catch {}
+}
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 9); }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtSize(n) {
@@ -205,23 +232,33 @@ async function tgFileUrl(fileId) {
 }
 
 /* ---------------- Shared index (pinned JSON in channel) ---------------- */
-async function fetchRemoteIndex() {
-  const chat = await tg('getChat', { chat_id: settings.chatId });
-  const pinned = chat.pinned_message;
-  if (!pinned || !pinned.document) return null;
-  if (pinned.document.file_name !== INDEX_NAME) return null; // unknown pin — don't touch it
-  const url = await tgFileUrl(pinned.document.file_id);
+/* Returns {state:'found', index, msgId} when the pinned index was read,
+   {state:'none'} only when getChat succeeded and there is definitely no
+   Drive index pinned. Any read/network failure THROWS — callers must
+   never treat a failed read as "empty drive" (that clobbered data). */
+async function downloadIndexDoc(fileId) {
+  const f = await tg('getFile', { file_id: fileId }, 90000);
+  const url = `https://api.telegram.org/file/bot${settings.token}/${f.file_path}`;
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 30000);
+  const timer = setTimeout(() => ctrl.abort(), 120000);
   let res;
   try { res = await fetch(url, { signal: ctrl.signal }); }
-  catch { throw new Error('Internet খুব ধীর, সময় শেষ হয়ে গেছে। আবার চেষ্টা করুন।'); }
+  catch { throw new Error('Internet খুব ধীর, তালিকা নামানো যায়নি। আবার চেষ্টা করুন।'); }
   finally { clearTimeout(timer); }
   if (!res.ok) throw new Error('Sync file নামানো যাচ্ছে না। আবার চেষ্টা করুন।');
   const data = await res.json().catch(() => null);
-  if (!data || !Array.isArray(data.files) || !Array.isArray(data.folders)) return null;
-  data.deletedIds = data.deletedIds || [];
-  return { index: data, msgId: pinned.message_id };
+  const idx = normalizeIndex(data);
+  if (!idx) throw new Error('Sync file-টা পড়া যাচ্ছে না। আবার চেষ্টা করুন।');
+  return idx;
+}
+async function fetchRemoteIndex() {
+  const chat = await tg('getChat', { chat_id: settings.chatId }, 90000);
+  const pinned = chat.pinned_message;
+  if (!pinned || !pinned.document) return { state: 'none', chatType: chat.type };
+  if (pinned.document.file_name !== INDEX_NAME)
+    return { state: 'none', unknownPin: true, chatType: chat.type };
+  const idx = await downloadIndexDoc(pinned.document.file_id);
+  return { state: 'found', index: idx, msgId: pinned.message_id, chatType: chat.type };
 }
 function mergeIndex(local, remote) {
   if (!remote) return local;
@@ -233,38 +270,169 @@ function mergeIndex(local, remote) {
   for (const f of remote.folders) folders.set(f.id, f);
   for (const f of local.folders) folders.set(f.id, f);
   for (const b of BUILTIN) if (!folders.has(b.id)) folders.set(b.id, { id: b.id, name: b.name, builtin: true });
+  const backups = [...new Set([...(remote.backupMsgIds || []), ...(local.backupMsgIds || [])])].slice(-5);
   return { version: 1, updatedAt: Math.max(local.updatedAt || 0, remote.updatedAt || 0),
-    folders: [...folders.values()], files: [...files.values()], deletedIds: [...deleted].slice(-500) };
+    folders: [...folders.values()], files: [...files.values()],
+    deletedIds: [...deleted].slice(-500), backupMsgIds: backups };
 }
+/* Auto-sync on open + on connect, with backoff for slow connections.
+   Same bot + same channel on any device => previous data comes back. */
 async function syncFromChannel(silent) {
   if (!settings.token || !settings.chatId) return;
-  const remote = await fetchRemoteIndex();
-  if (remote) {
-    index = mergeIndex(index, remote.index);
-    indexMsgId = remote.msgId;
-    localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
+  syncState = 'syncing'; syncError = ''; render();
+  let lastErr = null;
+  for (const wait of [0, 2000, 5000, 12000]) {
+    if (wait) await sleep(wait);
+    try {
+      const remote = await fetchRemoteIndex();
+      if (remote.state === 'found') {
+        index = mergeIndex(index, remote.index);   // empty local adopts pinned wholesale
+        indexMsgId = remote.msgId;
+        localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
+      } else if (index.files.length) {
+        // Local/cache has files but no pinned index (unpinned/deleted):
+        // restore the pin from what we have instead of showing empty.
+        await pushIndex();
+      }
+      cacheIndex();
+      syncState = 'ok'; lastSyncAt = Date.now(); render();
+      if (!silent) toast(remote.state === 'found'
+        ? 'সব device-এর ফাইল sync হয়ে গেছে ✓'
+        : 'এখনো কোনো sync file নেই — প্রথম upload-এর পর তৈরি হবে।');
+      return;
+    } catch (e) { lastErr = e; }
   }
-  if (!silent) toast(remote ? 'সব device-এর ফাইল sync হয়ে গেছে ✓' : 'এখনো কোনো sync file নেই — প্রথম upload-এর পর তৈরি হবে।');
+  syncState = 'error'; syncError = lastErr ? lastErr.message : '';
+  render();
+  throw lastErr || new Error('Sync হয়নি। আবার চেষ্টা করুন।');
 }
-/* Re-read, merge, then send + pin the new index; remove the old one. */
+/* Re-read, merge, then send + pin the new index. Old index messages are
+   kept as backups (unpinned, not deleted). If the pinned index cannot
+   be READ, the write is aborted — never clobber what we couldn't read. */
 async function pushIndex() {
-  const remote = await fetchRemoteIndex().catch(() => null);
-  if (remote) { index = mergeIndex(index, remote.index); indexMsgId = remote.msgId; }
+  let remote;
+  try { remote = await fetchRemoteIndex(); }
+  catch (e) {
+    throw new Error('আগের তালিকা পড়া যায়নি বলে save বন্ধ রাখা হয়েছে, ' +
+      'যাতে আগের ফাইল হারিয়ে না যায়। Internet দেখে ⟳ sync চাপুন। (' + e.message + ')');
+  }
+  if (remote.state === 'found') {
+    const merged = mergeIndex(index, remote.index);
+    const deleted = new Set(merged.deletedIds || []);
+    const lost = remote.index.files.filter(f => !deleted.has(f.id) &&
+      !merged.files.some(m => m.id === f.id));
+    if (lost.length) throw new Error('তালিকা মেলাতে সমস্যা হয়েছে, save বন্ধ রাখা হয়েছে। ⟳ sync চাপুন।');
+    index = merged;
+    indexMsgId = remote.msgId;
+  }
+  // Record the previous index message as a backup inside the new index
+  // (computed before sending, so one write carries it — no extra calls).
+  const oldId = indexMsgId;
+  const allBackups = [...new Set([...(index.backupMsgIds || []),
+    ...(oldId ? [oldId] : [])])];
+  const droppedBackups = allBackups.slice(0, Math.max(0, allBackups.length - 5));
+  index.backupMsgIds = allBackups.slice(-5);
   index.updatedAt = Date.now();
   const blob = new Blob([JSON.stringify(index)], { type: 'application/json' });
   const msg = await tgUpload('sendDocument',
     { chat_id: settings.chatId, caption: '📁 Telegram Drive sync file — এটা delete করবেন না, এতেই সব folder-এর তালিকা থাকে।' },
     'document', blob, INDEX_NAME, null,
     (s) => { if (s > 0) setStatus(`Telegram একটু অপেক্ষা করতে বলছে… ${s} সেকেন্ড (sync file)`); });
-  const oldId = indexMsgId;
   indexMsgId = msg.message_id;
   localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
+  cacheIndex();
   try { await tg('pinChatMessage', { chat_id: settings.chatId, message_id: indexMsgId, disable_notification: true }); }
   catch { toast('সতর্কতা: sync file pin করা যায়নি। Bot-কে admin করে pin permission দিন, নাহলে অন্য device-এ ফাইল দেখা যাবে না।', 6000); }
-  if (oldId && oldId !== indexMsgId) {
+  if (oldId && oldId !== indexMsgId)
     tg('unpinChatMessage', { chat_id: settings.chatId, message_id: oldId }, 30000, () => {}).catch(() => {});
-    tg('deleteMessage', { chat_id: settings.chatId, message_id: oldId }, 30000, () => {}).catch(() => {});
-  }
+  for (const bid of droppedBackups)
+    tg('deleteMessage', { chat_id: settings.chatId, message_id: bid }, 30000, () => {}).catch(() => {});
+}
+/* Recovery: re-read pinned + backup index messages (via forward, since
+   Bot API cannot fetch a message by id), merge everything, then scan
+   recent updates for Drive file posts missing from the index.
+   Honest limit: Bot API has no channel history, so very old posts
+   that were never in any index cannot be found automatically. */
+async function recoverFiles() {
+  if (!settings.token || !settings.chatId)
+    return setStatus('আগে Settings-এ bot token বসিয়ে channel connect করুন।', true);
+  setStatus('আগের ফাইল খুঁজছি… একটু অপেক্ষা করুন।');
+  const before = index.files.length;
+  try {
+    const remote = await fetchRemoteIndex();
+    if (remote.state === 'found') {
+      index = mergeIndex(index, remote.index);
+      indexMsgId = remote.msgId;
+      localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
+    }
+    const backupIds = [...new Set([...(index.backupMsgIds || []),
+      ...(indexMsgId ? [] : []),
+      Number(localStorage.getItem(LS_INDEX_MSG) || 0)])]
+      .filter(id => id && id !== indexMsgId);
+    for (const bid of backupIds) {
+      try {
+        const fwd = await tg('forwardMessage',
+          { chat_id: settings.chatId, from_chat_id: settings.chatId, message_id: bid }, 60000, () => {});
+        if (fwd.document && fwd.document.file_name === INDEX_NAME) {
+          const idx = await downloadIndexDoc(fwd.document.file_id);
+          index = mergeIndex(index, idx);
+        }
+        await tg('deleteMessage', { chat_id: settings.chatId, message_id: fwd.message_id }, 30000, () => {}).catch(() => {});
+      } catch { /* backup gone or unreadable — keep going */ }
+      await sleep(600);
+    }
+    // Scan recent updates for Drive posts not in the index.
+    try {
+      const updates = await tg('getUpdates', { limit: 100, timeout: 0 }, 60000, () => {});
+      const knownMsg = new Set(index.files.map(f => f.messageId));
+      const partGroups = new Map();
+      for (const u of updates) {
+        const m = u.channel_post || u.message;
+        if (!m || String(m.chat.id) !== String(settings.chatId)) continue;
+        const cap = m.caption || '';
+        if (!cap.startsWith('📁')) continue;
+        const doc = m.document || (m.photo ? m.photo[m.photo.length - 1] : null) || m.video || m.audio;
+        if (!doc || (doc.file_name === INDEX_NAME)) continue;
+        if (knownMsg.has(m.message_id)) continue;
+        const lines = cap.split('\n').map(x => x.trim());
+        const folderName = lines[0].replace(/^📁\s*/, '');
+        const fileName = lines[1] || doc.file_name || 'ফাইল';
+        let folder = index.folders.find(f => f.name === folderName);
+        if (!folder) { folder = { id: uid(), name: folderName || 'Documents', builtin: false }; index.folders.push(folder); }
+        const partMatch = (lines[2] || '').match(/Part (\d+)\/(\d+)\s*•\s*(\S+)/);
+        if (partMatch) {
+          const key = partMatch[3];
+          if (!partGroups.has(key)) partGroups.set(key,
+            { name: fileName, folderId: folder.id, total: Number(partMatch[2]), parts: [], date: (m.date || 0) * 1000 });
+          partGroups.get(key).parts.push({ i: Number(partMatch[1]) - 1,
+            fileId: doc.file_id, messageId: m.message_id, size: doc.file_size || 0 });
+        } else {
+          index.files.push({ id: uid(), name: fileName, folderId: folder.id,
+            size: doc.file_size || 0, mime: doc.mime_type || '',
+            date: (m.date || 0) * 1000 || Date.now(),
+            fileId: doc.file_id, messageId: m.message_id, fav: false, chunked: false });
+        }
+      }
+      for (const g of partGroups.values()) {
+        if (g.parts.length !== g.total) continue; // incomplete — skip
+        g.parts.sort((a, b) => a.i - b.i);
+        index.files.push({ id: uid(), name: g.name, folderId: g.folderId,
+          size: g.parts.reduce((sum, p) => sum + p.size, 0), mime: '',
+          date: g.date || Date.now(), fileId: g.parts[0].fileId,
+          messageId: g.parts[0].messageId, fav: false, chunked: true, parts: g.parts });
+      }
+    } catch { /* updates scan is best-effort */ }
+    cacheIndex(); render();
+    const recovered = index.files.length - before;
+    await pushIndex();
+    cacheIndex(); render();
+    syncState = 'ok';
+    setStatus(recovered > 0
+      ? `✅ ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`
+      : `খোঁজা শেষ। এখন মোট ${index.files.length} ফাইল আছে। ` +
+        'Bot channel-এর পুরনো ইতিহাস পড়তে পারে না, তাই তালিকার বাইরের খুব পুরনো ফাইল ' +
+        'automatic ফিরে নাও আসতে পারে — ফাইলগুলো channel-এই আছে।');
+  } catch (e) { setStatus('ফিরিয়ে আনা যায়নি: ' + e.message, true); }
 }
 
 /* ---------------- UI ---------------- */
@@ -304,13 +472,23 @@ function render() {
   if (view === 'settings') return renderSettings(v);
   if (view === 'folders') return renderFolders(v);
 
+  const syncBanner = syncState === 'syncing'
+    ? `<div class="card" style="margin-bottom:12px"><b>⟳ Sync হচ্ছে…</b>
+       <p>Telegram থেকে আপনার ফাইলের তালিকা আনা হচ্ছে। Internet ধীর হলে একটু সময় লাগতে পারে — অপেক্ষা করুন, ফাইল হারায়নি।</p></div>`
+    : syncState === 'error'
+    ? `<div class="card warn" style="margin-bottom:12px"><b>⚠ Sync হয়নি</b>
+       <p>${esc(syncError)} ফাইলগুলো channel-এই আছে, শুধু তালিকাটা আসেনি।</p>
+       <button class="btn" id="syncRetry">আবার sync করুন</button></div>`
+    : '';
   const totalSize = index.files.reduce((s, f) => s + (f.size || 0), 0);
   const pct = Math.min(100, Math.round(index.files.length / 5)); // visual only
-  let html = '';
+  let html = syncBanner;
   if (view === 'home' && !searchText) {
     html += `<div class="storage"><div class="ring" style="--pct:${pct}%"><i>${index.files.length}</i></div>
       <div><div class="st-t">Telegram Storage</div>
-      <div class="st-s">${index.files.length} ফাইল • ${fmtSize(totalSize)} নিরাপদে saved<br>Android ও iOS — সব device-এ একই folder</div></div></div>
+      <div class="st-s">${syncState === 'syncing' && !index.files.length
+        ? 'Sync হচ্ছে… আগের ফাইল আনা হচ্ছে'
+        : `${index.files.length} ফাইল • ${fmtSize(totalSize)} নিরাপদে saved`}<br>Android ও iOS — সব device-এ একই folder</div></div></div>
       <div class="sec"><b>Categories</b></div><div class="grid">`;
     for (const b of BUILTIN) {
       const inF = index.files.filter(f => f.folderId === b.id);
@@ -326,7 +504,11 @@ function render() {
     : currentFolder ? folderMeta(currentFolder).name : 'সাম্প্রতিক ফাইল';
   html += `<div class="sec"><b>${esc(title)}</b>${currentFolder && !searchText ? '<button id="clearCat">সব দেখুন</button>' : ''}</div>`;
   html += list.length ? list.map(fileRow).join('')
-    : `<div class="empty">${settings.token && settings.chatId
+    : `<div class="empty">${syncState === 'syncing'
+        ? '⟳ Sync হচ্ছে…<br>আপনার আগের ফাইলগুলো আনা হচ্ছে, একটু অপেক্ষা করুন।'
+        : syncState === 'error'
+        ? 'তালিকা আসেনি বলে ফাইল দেখা যাচ্ছে না।<br>ওপরের "আবার sync করুন" বাটনে tap করুন।'
+        : settings.token && settings.chatId
         ? 'এখানে এখনো কোনো ফাইল নেই।<br>নিচের + বাটনে tap করে প্রথম ফাইল upload করুন।'
         : 'আগে Settings-এ গিয়ে bot token বসিয়ে<br>channel connect করুন।'}</div>`;
   v.innerHTML = html;
@@ -334,6 +516,7 @@ function render() {
     currentFolder = currentFolder === el.dataset.cat ? null : el.dataset.cat; render();
   });
   const cc = $('#clearCat'); if (cc) cc.onclick = () => { currentFolder = null; render(); };
+  const sr = $('#syncRetry'); if (sr) sr.onclick = () => syncFromChannel(false).catch(() => {});
   bindFileRows(v);
 }
 function bindFileRows(v) {
@@ -389,6 +572,13 @@ function renderSettings(v) {
     <button class="btn" id="saveBtn">Save করুন</button>
   </div>
   <div class="card">
+    <h3>আগের ফাইল দেখা যাচ্ছে না?</h3>
+    <p>একই bot আর একই channel connect করলেই আগের সব ফাইল automatic
+    ফিরে আসার কথা। তবুও না এলে এই বাটনে tap করুন — channel-এর তালিকা
+    আর backup থেকে ফাইলগুলো ফিরিয়ে আনা হবে।</p>
+    <button class="btn" id="recoverBtn">↩ আগের ফাইল ফিরিয়ে আনুন</button>
+  </div>
+  <div class="card">
     <h3>Theme</h3>
     <button class="btn secondary" id="themeToggle">◐ Dark / Light বদলান</button>
   </div>
@@ -406,8 +596,19 @@ function renderSettings(v) {
     বড় ফাইল upload-এর সময় app-টা খোলা রাখুন (screen জেগে থাকবে)।
     মাঝপথে থামলেও আবার একই ফাইল বেছে নিলে বাকি অংশ থেকেই শুরু হবে।</p>
     <p>Channel-এর pin করা sync file-টা delete করবেন না।</p>
+  </div>
+  <div class="card">
+    <h3>About / Developer</h3>
+    <p><b>Telegram Drive</b> v${APP_VERSION}<br>
+    Developer: <b>Mujahid</b><br>
+    Telegram: <a href="https://t.me/Mrobidrive_bot" target="_blank" rel="noopener">@Mrobidrive_bot</a><br>
+    GitHub: <a href="https://github.com/mojahidrobi21-ctrl/telegram-drive" target="_blank" rel="noopener">mojahidrobi21-ctrl/telegram-drive</a></p>
+    <p>আপনার সব ফাইল আপনার নিজের Telegram channel-এই থাকে —
+    অন্য কোনো server-এ যায় না। একই bot দিয়ে Android বা iPhone,
+    যেখান থেকেই connect করুন, আগের সব ফাইল একই folder-এ ফিরে আসবে।</p>
   </div>`;
   $('#themeToggle').onclick = toggleTheme;
+  const rb = $('#recoverBtn'); if (rb) rb.onclick = recoverFiles;
   $('#detectBtn').onclick = detectChannels;
   $('#testBtn').onclick = testConnection;
   $('#saveBtn').onclick = saveSettings;
@@ -435,15 +636,20 @@ async function detectChannels() {
       return;
     }
     setStatus('');
+    const typeLabel = (t) => t === 'channel' ? 'Channel ✓'
+      : t === 'private' ? '⚠ এটা আপনার নিজের chat, channel না'
+      : t === 'group' || t === 'supergroup' ? 'Group' : t;
     list.innerHTML = [...chats.values()].map(c =>
-      `<button class="pick" data-chat="${c.id}" data-title="${esc(c.title || c.first_name || c.id)}">
-        ✈ <span>${esc(c.title || c.first_name || c.id)}<small>${esc(c.type)} • ID: ${c.id}</small></span></button>`).join('');
+      `<button class="pick" data-chat="${c.id}" data-type="${esc(c.type)}" data-title="${esc(c.title || c.first_name || c.id)}">
+        ✈ <span>${esc(c.title || c.first_name || c.id)}<small>${esc(typeLabel(c.type))} • ID: ${c.id}</small></span></button>`).join('');
     list.querySelectorAll('[data-chat]').forEach(el => el.onclick = () => {
       $('#chatIdInput').value = el.dataset.chat;
       settings.chatTitle = el.dataset.title;
       list.querySelectorAll('.pick').forEach(p => p.classList.remove('sel'));
       el.classList.add('sel');
-      toast('Channel বেছে নেওয়া হয়েছে — এখন Save করুন।');
+      if (el.dataset.type === 'private')
+        toast('সতর্কতা: এটা channel না, আপনার নিজের chat। ফাইল channel-এ রাখতে চাইলে channel-টা বেছে নিন, নাহলে আগের ফাইল দেখা যাবে না।', 7000);
+      else toast('Channel বেছে নেওয়া হয়েছে — এখন Save করুন।');
     });
   } catch (e) { setStatus(e.message, true); }
 }
@@ -456,6 +662,8 @@ async function testConnection() {
     const [me, chat] = await Promise.all([
       tg('getMe', {}), tg('getChat', { chat_id: form.chatId })]);
     settings.chatTitle = chat.title || settings.chatTitle;
+    if (chat.type === 'private')
+      setStatus('সতর্কতা: এটা channel না, আপনার নিজের chat। আগের ফাইল channel-এ থাকলে এখানে দেখা যাবে না। Channel বেছে নেওয়াই ভালো।', true);
     await tg('sendMessage', { chat_id: form.chatId,
       text: '✅ Telegram Drive connect হয়েছে! এই channel-এই আপনার ফাইল save হবে।' });
     setStatus(`সফল! Bot: @${me.username} • Channel: ${chat.title || form.chatId} — এখন Save করুন।`);
@@ -464,17 +672,29 @@ async function testConnection() {
 async function saveSettings() {
   const form = readSettingsForm();
   if (!form.token || !form.chatId) return setStatus('Token আর Channel ID দুটোই লাগবে।', true);
+  if (String(form.chatId) !== String(settings.chatId || '')) {
+    // Different channel: don't carry the old channel's list over.
+    index = freshIndex(); indexMsgId = null;
+    localStorage.removeItem(LS_INDEX_MSG);
+  }
   settings = { ...settings, ...form };
   localStorage.setItem(LS_SETTINGS, JSON.stringify(settings));
   mirrorCredentials();
-  setStatus('Save হয়েছে। ফাইলের তালিকা sync করছি…');
+  setStatus('Save হয়েছে। আগের ফাইলের তালিকা sync করছি…');
   try {
     await syncFromChannel(true);
-    setStatus('✅ Connect হয়ে গেছে! এখন + বাটনে tap করে ফাইল upload করুন।');
+    setStatus(index.files.length
+      ? `✅ Connect হয়ে গেছে! আগের ${index.files.length} ফাইল ফিরে এসেছে।`
+      : '✅ Connect হয়ে গেছে! এখন + বাটনে tap করে ফাইল upload করুন।');
     view = 'home'; render();
-  } catch (e) { setStatus(e.message, true); }
+  } catch (e) {
+    view = 'home'; render();
+    setStatus('Connect save হয়েছে, কিন্তু তালিকা sync হয়নি: ' + e.message +
+      ' ফাইল হারায়নি — internet ভালো হলে "আবার sync করুন" চাপুন।', true);
+  }
 }
 async function saveIndexQuiet() {
+  cacheIndex();
   if (!settings.token || !settings.chatId) return;
   try { await pushIndex(); }
   catch (e) { setStatus('Sync হয়নি: ' + e.message, true); }
@@ -802,6 +1022,7 @@ function addLinkNote(kind, existing) {
         entry.messageId = msg.message_id;
       }
       if (!editing) index.files.push(entry);
+      cacheIndex();
       hideSheet(); render();
       toast('Telegram-এ save হয়ে গেছে ✓');
       await pushIndex();
@@ -1050,6 +1271,7 @@ async function uploadOne(job) {
       parts: plan.length > 1 ? parts : undefined });
     delete progressMap[key]; savePartsProgress(progressMap);
     job.state = 'done'; job.progress = 1;
+    cacheIndex();
     indexDirty = true; filesSinceIndexPush++;
     render();
     toast(`"${file.name}" upload হয়ে গেছে, Telegram-এ saved ✓`);
@@ -1082,8 +1304,7 @@ applyTheme(localStorage.getItem(LS_THEME) ||
 $('#themeBtn').onclick = toggleTheme;
 $('#syncBtn').onclick = async () => {
   if (busy) return; busy = true;
-  setStatus('Sync করছি…');
-  try { await syncFromChannel(false); setStatus(''); render(); }
+  try { await syncFromChannel(false); setStatus(''); }
   catch (e) { setStatus(e.message, true); }
   busy = false;
 };
@@ -1112,10 +1333,9 @@ try {
 } catch {}
 checkInterruptedQueue();
 if (settings.token && settings.chatId) {
-  setStatus('ফাইলের তালিকা sync করছি…');
   syncFromChannel(true)
-    .then(() => { setStatus(''); render(); checkInterruptedQueue(); })
-    .catch((e) => setStatus(e.message, true));
+    .then(() => { checkInterruptedQueue(); })
+    .catch(() => { checkInterruptedQueue(); });
 }
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

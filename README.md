@@ -106,3 +106,18 @@ APK-টাও একই Telegram sync ব্যবহার করে, তাই
 - `index.html`, `style.css`, `app.js` — পুরো app (কোনো library লাগে না)
 - `manifest.webmanifest`, `sw.js`, `icons/` — install করা যায় এমন PWA হওয়ার জন্য
 - `android/` — APK wrapper-এর source
+
+## v2.1 — আগের ফাইল automatic ফিরে আসবে
+
+একই bot আর একই channel দিয়ে Android বা iPhone, যেখান থেকেই connect করুন,
+আগের সব ফাইল একই folder-এ automatic ফিরে আসবে। App খুললেই নিজে থেকে
+sync হয়; internet ধীর হলে "Sync হচ্ছে…" দেখাবে, ভুল করে 0 ফাইল দেখাবে না।
+তালিকা পড়া না গেলে app কোনোভাবেই আগের তালিকা মুছে ফেলবে না।
+
+তবুও ফাইল না দেখলে **Settings → "আগের ফাইল ফিরিয়ে আনুন"** বাটনে tap করুন।
+Channel-এর pin করা তালিকা আর backup থেকে ফাইলগুলো ফিরিয়ে আনা হবে।
+একটা সীমা: Telegram bot channel-এর পুরনো ইতিহাস পড়তে পারে না, তাই
+তালিকার বাইরের খুব পুরনো ফাইল automatic ফিরে নাও আসতে পারে —
+ফাইলগুলো channel-এই থাকে, হারায় না।
+
+**Developer:** Mujahid · Telegram: [@Mrobidrive_bot](https://t.me/Mrobidrive_bot)

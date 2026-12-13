@@ -1,6 +1,6 @@
 // Telegram Drive service worker — caches the app shell so it installs and
 // opens fast/offline. Telegram API calls are never cached.
-const CACHE = 'telegram-drive-v2';
+const CACHE = 'telegram-drive-v2.1';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon.svg'];
 
