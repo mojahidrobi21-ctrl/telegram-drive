@@ -11,7 +11,7 @@ const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
 const LS_DIAG = 'td_diag_v1';
-const APP_VERSION = '2.4';
+const APP_VERSION = '2.5';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -19,7 +19,12 @@ const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
    parts could never be downloaded back through the bot. 19MB parts
    keep a 2GB video (~108 parts) fully downloadable and reassemblable. */
 const PART_SIZE = 19 * 1024 * 1024;
-const CHUNK_THRESHOLD = 45 * 1024 * 1024; // above this, always chunk
+/* v2.5: chunk anything above 19MB. Before, the threshold was 45MB, so a
+   33MB video was uploaded as ONE message — and since Bot API getFile
+   caps downloads at 20MB, such a file could never be downloaded or
+   previewed through the bot again. Now every file >19MB is split into
+   19MB parts, so every future file is fully downloadable/reassemblable. */
+const CHUNK_THRESHOLD = PART_SIZE; // above this, always chunk
 const PACE_MS = 1200;                     // pause between sendDocument calls
 const LS_QUEUE = 'td_queue_v2';           // persisted upload queue metadata
 const LS_PARTS = 'td_parts_v2';           // persisted uploaded-parts progress
@@ -169,6 +174,28 @@ function partPlan(size) {
     parts.push({ i, start, end, size: end - start });
   }
   return parts;
+}
+/* Deep link to a message in the private channel, for the Telegram app.
+   Channel ids look like -1001234567890; t.me/c/ wants the part after
+   the -100 prefix. Returns null if the id format is unexpected. */
+function channelMessageUrl(messageId, chatId) {
+  const m = String(chatId ?? settings.chatId ?? '').trim().match(/^-100(\d+)$/);
+  if (!m || !messageId) return null;
+  return `https://t.me/c/${m[1]}/${messageId}`;
+}
+/* How a file can be downloaded on this platform — pure, unit-testable.
+   Android APK (native bridge): everything downloads natively to
+   Downloads/TelegramDrive/, chunked parts reassembled by native code.
+   iOS/browser PWA: JS fetch of the /file/ URL is CORS-blocked, so a
+   single <=20MB file opens via its direct URL (share/save from there),
+   and chunked or >20MB-single files deep-link into the Telegram app at
+   the exact channel message. A single >20MB file (uploaded before
+   v2.5) can never come through the Bot API — deep link only. */
+function downloadPlan(f, isNative) {
+  if (f.chunked && f.parts && f.parts.length)
+    return isNative ? 'native-parts' : 'telegram-parts';
+  if (f.size > MAX_DOWNLOAD) return 'telegram-single';
+  return isNative ? 'native-single' : 'file-url';
 }
 function fmtEta(sec) {
   if (!isFinite(sec) || sec < 0) return '';
@@ -987,9 +1014,15 @@ function renderSettings(v) {
   <div class="card warn">
     <h3>বড় ফাইল আর background upload</h3>
     <p><b>2GB বা তার বড় ভিডিওও upload করা যাবে।</b> Telegram bot একবারে 50MB-এর
-    বেশি নেয় না, তাই বড় ফাইল app নিজে ছোট ছোট অংশে ভাগ করে পাঠায়, আর
+    বেশি নেয় না, আর download-এর সময় 20MB-এর বড় ফাইল দিতে পারে না। তাই
+    19MB-এর বড় ফাইল app নিজে ছোট ছোট অংশে ভাগ করে পাঠায়, আর
     download-এর সময় আবার জোড়া লাগিয়ে পুরো ফাইলটাই দেয়। Folder-এ ফাইলটা
     একটাই দেখাবে — অংশগুলো শুধু channel-এর ভেতরে থাকে।</p>
+    <p><b>Download:</b> প্রতিটা ফাইলে tap করলেই Download বাটন পাবেন।
+    Android app-এ সব ফাইল সরাসরি Downloads folder-এ নেমে আসবে।
+    iPhone-এ ছোট ফাইল নতুন page-এ খুলবে (সেখান থেকে save করুন), আর
+    বড় ফাইলের জন্য "Telegram app-এ খুলুন" বাটন ঠিক ফাইলটার জায়গায়
+    নিয়ে যাবে।</p>
     <p><b>Android app:</b> upload শুরু করে app থেকে বের হয়ে গেলেও, screen বন্ধ
     করলেও upload চলতে থাকবে — ওপরে notification-এ progress দেখা যাবে।
     তবে app-টা recent থেকে swipe করে পুরোপুরি বন্ধ করলে upload থেমে যাবে;
@@ -1187,23 +1220,57 @@ async function openFile(id) {
   const f = index.files.find(x => x.id === id);
   if (!f) return;
   if (f.kind === 'link' || f.kind === 'note') return openLinkNote(f);
-  if (f.chunked && f.parts && f.parts.length) {
+  const plan = downloadPlan(f, !!(nativeBridge() && nativeBridge().downloadParts));
+  const meta = `${fmtSize(f.size)} • ${esc(folderMeta(f.folderId).name)} • ${fmtDate(f.date)}`;
+  if (plan === 'native-parts') {
     showSheet(`<h3>${esc(f.name)}</h3>
       <p style="color:var(--muted);font-weight:600;line-height:1.6">
-      ${fmtSize(f.size)} • ${esc(folderMeta(f.folderId).name)} • ${fmtDate(f.date)}<br>
+      ${meta}<br>
       বড় ফাইল বলে ${f.parts.length} অংশে save আছে। Download চাপলে সব অংশ
-      জোড়া লাগিয়ে পুরো ফাইলটা নেমে আসবে।${nativeBridge() ? ' ফাইলটা Downloads folder-এ যাবে।' : ''}</p>
+      জোড়া লাগিয়ে পুরো ফাইলটা Downloads folder-এ নেমে আসবে।</p>
       <button class="btn" id="dlChunked">⬇ Download করুন (${fmtSize(f.size)})</button>
       <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
     $('#closeSheet').onclick = hideSheet;
     $('#dlChunked').onclick = () => downloadChunked(f);
     return;
   }
-  if (f.size > MAX_DOWNLOAD) {
+  if (plan === 'telegram-parts') {
+    // iOS/browser: parts can't be fetched+reassembled here (CORS), so
+    // land the user on the first part inside the Telegram app instead
+    // of a dead end. Parts are consecutive messages in the channel.
+    const first = [...f.parts].sort((a, b) => a.i - b.i)[0];
+    const link = channelMessageUrl(first && first.messageId);
     showSheet(`<h3>${esc(f.name)}</h3>
-      <p style="color:var(--muted);font-weight:600;line-height:1.6">ফাইলটা 20MB-এর বড়, তাই app থেকে খোলা যাচ্ছে না।
-      Telegram-এর channel থেকে সরাসরি download করে নিন।</p>
-      <button class="btn secondary" onclick="document.querySelector('#modal').classList.add('hidden')">বন্ধ করুন</button>`);
+      <p style="color:var(--muted);font-weight:600;line-height:1.6">
+      ${meta}<br>
+      বড় ফাইল বলে ${f.parts.length} অংশে save আছে। iPhone-এ অংশগুলো
+      জোড়া লাগানো যায় না — Android app-এ Download চাপলেই পুরো ফাইলটা
+      একসাথে নেমে আসবে। এখান থেকে চাইলে Telegram app-এ ফাইলটার
+      জায়গায় সরাসরি যেতে পারবেন, অংশগুলো পরপরই আছে।</p>
+      ${link ? `<a class="btn" style="text-align:center;text-decoration:none" href="${link}" target="_blank" rel="noopener">✈ Telegram app-এ খুলুন</a>`
+             : '<button class="btn" id="dlChunked">⬇ Download চেষ্টা করুন</button>'}
+      <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
+    $('#closeSheet').onclick = hideSheet;
+    const dl = $('#dlChunked'); if (dl) dl.onclick = () => downloadChunked(f);
+    return;
+  }
+  if (plan === 'telegram-single') {
+    // Single file >20MB (uploaded before v2.5 chunked at 19MB): Bot API
+    // getFile can never return it, on any platform. Deep-link straight
+    // to the message in the Telegram app — one tap to download/save.
+    const link = channelMessageUrl(f.messageId);
+    showSheet(`<h3>${esc(f.name)}</h3>
+      <p style="color:var(--muted);font-weight:600;line-height:1.6">
+      ${meta}<br>
+      এই ফাইলটা আগের version-এ একটানা upload হয়েছিল, আর Telegram bot
+      20MB-এর বড় ফাইল app-কে দিতে পারে না — তাই এটা app-এর ভেতরে
+      খোলা/download করা যাচ্ছে না। নিচের বাটনে tap করলেই Telegram
+      app-এ ঠিক এই ফাইলটাই খুলবে, সেখান থেকে download/save করে নিন।
+      এখন থেকে upload করা সব বড় ফাইল app থেকেই download হবে।</p>
+      ${link ? `<a class="btn" style="text-align:center;text-decoration:none" href="${link}" target="_blank" rel="noopener">⬇ Telegram app-এ খুলে download করুন</a>`
+             : '<p style="color:var(--muted);font-weight:600">Telegram app-এ আপনার channel খুলে ফাইলটা download করে নিন।</p>'}
+      <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
+    $('#closeSheet').onclick = hideSheet;
     return;
   }
   showSheet(`<h3>${esc(f.name)}</h3><p style="color:var(--muted);font-weight:700">খুলছি… একটু অপেক্ষা করুন।</p>`);
@@ -1223,9 +1290,11 @@ async function openFile(id) {
       ? '<button class="btn" id="dlNative">⬇ Download করুন</button>'
       : `<a class="btn" style="text-align:center;text-decoration:none" href="${url}" download="${esc(f.name)}" target="_blank" rel="noopener">⬇ Download করুন</a>
          <p style="color:var(--muted);font-weight:600">Download চাপলে ফাইলটা নতুন page-এ খুলবে — সেখান থেকে share/save করে নিন।</p>`;
+    const tgLink = channelMessageUrl(f.messageId);
     showSheet(`<h3>${esc(f.name)}</h3>${media}
-      <p style="color:var(--muted);font-weight:600">${fmtSize(f.size)} • ${esc(folderMeta(f.folderId).name)} • ${fmtDate(f.date)}</p>
+      <p style="color:var(--muted);font-weight:600">${meta}</p>
       ${dlBtn}
+      ${tgLink ? `<a class="btn secondary" style="text-align:center;text-decoration:none" href="${tgLink}" target="_blank" rel="noopener">✈ Telegram app-এ খুলুন</a>` : ''}
       <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
     $('#closeSheet').onclick = hideSheet;
     const dlNative = $('#dlNative');
@@ -1236,7 +1305,16 @@ async function openFile(id) {
       hideSheet();
       toast('Download শুরু হয়েছে — ওপরে notification-এ progress দেখুন। শেষ হলে Downloads folder-এ পাবেন।', 6000);
     };
-  } catch (e) { hideSheet(); setStatus(e.message, true); }
+  } catch (e) {
+    const link = channelMessageUrl(f.messageId);
+    if (link) {
+      showSheet(`<h3>${esc(f.name)}</h3>
+        <p style="color:var(--muted);font-weight:600;line-height:1.6">${esc(e.message)}</p>
+        <a class="btn" style="text-align:center;text-decoration:none" href="${link}" target="_blank" rel="noopener">✈ Telegram app-এ খুলুন</a>
+        <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
+      $('#closeSheet').onclick = hideSheet;
+    } else { hideSheet(); setStatus(e.message, true); }
+  }
 }
 /* Download a chunked file and reassemble its parts in order.
    Android APK: native code streams parts straight to Downloads, so a

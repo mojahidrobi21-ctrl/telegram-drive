@@ -166,3 +166,23 @@ app খুললেই (বা upload করলেই) app নিজে থে�
 **Update পেতে:** Android-এ নতুন APK আগেরটার ওপরে install করে app
 খুলুন, এক মিনিট অপেক্ষা করুন। তারপর iPhone-এ Telegram Drive খুলুন।
 Settings-এর About-এ **v2.4** লেখা থাকলেই নতুন version চলছে।
+
+## v2.5 — app-এর ভেতরেই Download
+
+প্রতিটা ফাইলে tap করলেই এখন **Download** বাটন পাবেন।
+
+- **Android app:** সব ফাইল সরাসরি Downloads folder-এ নেমে আসবে —
+  বড় ফাইল অংশে অংশে নেমে নিজে নিজে জোড়া লেগে পুরো ফাইল হবে।
+- **iPhone:** ছোট ফাইল (20MB-এর নিচে) নতুন page-এ খুলবে, সেখান থেকে
+  save করুন। বড় ফাইলের জন্য **"Telegram app-এ খুলুন"** বাটন ঠিক
+  ফাইলটার জায়গায় নিয়ে যাবে — এক tap-এই download/save।
+- এখন থেকে **19MB-এর বড় ফাইল** upload-এর সময়ই অংশে ভাগ হয়ে যাবে,
+  তাই ভবিষ্যতের সব বড় video app থেকেই download করা যাবে।
+- আগের version-এ একটানা upload হওয়া 20MB-এর বড় ফাইল (যেমন 33MB-এর
+  video-টা) Telegram bot app-কে দিতে পারে না — ওগুলো "Telegram app-এ
+  খুলুন" বাটন দিয়েই নামাতে হবে। ফাইল channel-এই নিরাপদে আছে।
+
+**Update পেতে:** Android-এ নতুন APK আগেরটার ওপরে install করুন।
+iPhone-এ Telegram Drive খুলুন, "নতুন version এসেছে" এলে tap করুন,
+না এলে app বন্ধ করে আবার খুলুন। Settings-এর About-এ **v2.5** লেখা
+থাকলেই নতুন version চলছে।
