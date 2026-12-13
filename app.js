@@ -11,7 +11,7 @@ const LS_THEME = 'td_theme';
 const LS_INDEX_MSG = 'td_index_msg_id';
 const LS_INDEX_CACHE = 'td_index_cache_v1';
 const LS_DIAG = 'td_diag_v1';
-const APP_VERSION = '2.3';
+const APP_VERSION = '2.4';
 const MAX_UPLOAD = 50 * 1024 * 1024;      // Telegram Bot API sendDocument limit
 const MAX_DOWNLOAD = 20 * 1024 * 1024;    // Telegram Bot API getFile limit
 /* Big files are split into parts. Part size must stay under the 20MB
@@ -612,23 +612,36 @@ async function syncFromChannel(silent) {
         try {
           setStatus('তালিকা নামানো যায়নি — channel থেকে আগের ফাইল খুঁজছি…');
           const recovered = await scanUpdatesForDrivePosts();
-          if (recovered > 0) {
+          /* Healing write (v2.4): the /file/ download also fails in the
+             Android WebView, so the device that HAS the complete local
+             index (e.g. Android, 14 files) could never write text chunks
+             for iOS — a permanent deadlock. If local state is non-empty
+             it is trustworthy enough to heal from: write a fresh index
+             (document + text chunks + manifest) from local state. The
+             unreadable pinned index message is kept as a recorded
+             backup, never deleted, so even if local were a subset
+             (another device added files since), nothing is destroyed.
+             Only an EMPTY local state must never write (clobber). */
+          if (recovered > 0 || index.files.length > 0) {
             indexMsgId = e.pinnedMsgId || indexMsgId;
             if (indexMsgId) localStorage.setItem(LS_INDEX_MSG, String(indexMsgId));
             await pushIndex({ skipRemoteRead: true, oldIndexMsgId: e.pinnedMsgId,
               manifest: e.manifest || null });
             cacheIndex();
             syncState = 'ok'; lastSyncAt = Date.now();
-            saveDiag({ syncOk: true, indexVia: 'recovery-scan', recovered,
+            saveDiag({ syncOk: true,
+              indexVia: recovered > 0 ? 'recovery-scan' : 'healing-write', recovered,
               fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
             render();
-            toast(`✅ আগের ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`, 6000);
+            toast(recovered > 0
+              ? `✅ আগের ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`
+              : `✅ তালিকা ঠিক করে দেওয়া হয়েছে — এখন মোট ${index.files.length} ফাইল সব device-এ দেখা যাবে।`, 6000);
             return;
           }
           lastErr = stepError(e.step || 'download', new Error(e.rawMessage || e.message),
             'তালিকা নামানো যায়নি, আর channel-এর সাম্প্রতিক post থেকেও আগের ফাইল পাওয়া যায়নি। ' +
-            'ফাইলগুলো channel-এই আছে। Android app থেকে একবার app খুললে তালিকা ঠিক হয়ে যাবে, ' +
-            'অথবা Settings-এর "আগের ফাইল ফিরিয়ে আনুন" চাপুন।');
+            'ফাইলগুলো channel-এই আছে। যে device-এ ফাইলগুলো দেখা যাচ্ছে, সেই device-এ ' +
+            'একবার app খুললেই তালিকা ঠিক হয়ে যাবে, অথবা Settings-এর "আগের ফাইল ফিরিয়ে আনুন" চাপুন।');
           lastErr.indexDownloadFailed = true;
           break; // download mechanics already retried — don't loop 4x
         } catch (healErr) {
@@ -648,14 +661,32 @@ async function syncFromChannel(silent) {
 }
 /* Re-read, merge, then send + pin the new index. Old index messages are
    kept as backups (unpinned, not deleted). If the pinned index cannot
-   be READ, the write is aborted — never clobber what we couldn't read. */
+   be READ and local state is empty, the write is aborted — never
+   clobber what we couldn't read. But if local state is non-empty and
+   only the pinned DOCUMENT download failed (no CORS on /file/ in
+   Android WebView / iOS Safari), aborting forever deadlocks sync:
+   the device holding the complete index could never create the text
+   chunks other devices need. So then we heal: merge anything the
+   recent-post scan finds, write a fresh index + text chunks +
+   manifest from local state, and keep the unreadable pinned message
+   as a recorded backup (never deleted) — even if local were a subset,
+   nothing is destroyed. Returns {healed:true} on a healing write. */
 async function pushIndex(opts = {}) {
   let remote = { state: 'none', manifest: opts.manifest || null };
+  let healed = false;
   if (!opts.skipRemoteRead) {
     try { remote = await fetchRemoteIndex(); }
     catch (e) {
-      throw new Error('আগের তালিকা পড়া যায়নি বলে save বন্ধ রাখা হয়েছে, ' +
-        'যাতে আগের ফাইল হারিয়ে না যায়। Internet দেখে ⟳ sync চাপুন। (' + e.message + ')');
+      if (!(e.indexDownloadFailed && index.files.length > 0)) {
+        throw new Error('আগের তালিকা পড়া যায়নি বলে save বন্ধ রাখা হয়েছে, ' +
+          'যাতে আগের ফাইল হারিয়ে না যায়। Internet দেখে ⟳ sync চাপুন। (' + e.message + ')');
+      }
+      // Healing write from trustworthy local state (see above).
+      healed = true;
+      remote = { state: 'healing', manifest: e.manifest || null };
+      indexMsgId = e.pinnedMsgId || indexMsgId;
+      try { await scanUpdatesForDrivePosts(); }
+      catch (scanErr) { saveDiag(diagFromError(scanErr)); }
     }
   } else if (opts.oldIndexMsgId) {
     // Healing write after recovery scan: the unreadable pinned index
@@ -697,6 +728,9 @@ async function pushIndex(opts = {}) {
     tg('unpinChatMessage', { chat_id: settings.chatId, message_id: oldId }, 30000, () => {}).catch(() => {});
   for (const bid of droppedBackups)
     tg('deleteMessage', { chat_id: settings.chatId, message_id: bid }, 30000, () => {}).catch(() => {});
+  if (healed) saveDiag({ syncOk: true, indexVia: 'healing-write',
+    fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
+  return { healed };
 }
 /* Recovery: re-read pinned + backup index messages (via forward, since
    Bot API cannot fetch a message by id), merge everything, then scan
@@ -752,8 +786,23 @@ async function recoverFiles() {
       }
     }
     cacheIndex(); render();
-    syncState = 'ok';
-    saveDiag({ syncOk: true, indexVia: remoteFailed ? 'recovery-scan' : (diag.indexVia || ''),
+    if (remoteFailed && !index.files.length) {
+      // Download blocked and nothing recovered: this is NOT a successful
+      // sync — diagnostics must not say "শেষ sync: সফল" (v2.3 screenshot).
+      syncState = 'error';
+      syncError = 'তালিকা নামানো যায়নি, আগের ফাইলও ফিরে আসেনি। ফাইলগুলো channel-এই আছে। ' +
+        'যে device-এ ফাইলগুলো দেখা যাচ্ছে, সেই device-এ একবার app খুললেই তালিকা ঠিক হয়ে যাবে।';
+      saveDiag({ syncOk: false, ...diagFromError(remoteFailed),
+        recovered, fileCount: 0 });
+      render();
+      setStatus('খোঁজা শেষ, কিন্তু আগের ফাইল ফিরে আসেনি — তালিকা নামানো আটকে গেছে। ' +
+        'ফাইলগুলো channel-এই আছে। যে device-এ ফাইলগুলো দেখা যাচ্ছে, সেই device-এ ' +
+        'একবার app খুলুন, তারপর এখানে আবার sync চাপুন।', true);
+      return;
+    }
+    syncState = 'ok'; syncError = '';
+    saveDiag({ syncOk: true,
+      indexVia: remoteFailed ? (recovered > 0 ? 'recovery-scan' : 'healing-write') : (diag.indexVia || ''),
       recovered, fileCount: index.files.length, lastError: '', lastStep: '', lastRawError: '' });
     setStatus(recovered > 0
       ? `✅ ${recovered}টা ফাইল ফিরে এসেছে। এখন মোট ${index.files.length} ফাইল।`
@@ -924,7 +973,7 @@ function renderSettings(v) {
     Pin করা sync file: <b>${diag.pinnedFound === true ? 'পাওয়া গেছে ✓'
       : diag.pinnedFound === false ? 'পাওয়া যায়নি ✗' : 'এখনো check হয়নি'}</b><br>
     এখন ফাইল: <b>${index.files.length}টা</b><br>
-    শেষ sync: <b>${diag.syncOk === true ? 'সফল ✓' : diag.syncOk === false ? 'হয়নি ✗' : 'এখনো হয়নি'}</b>
+    শেষ sync: <b>${diag.syncOk === true && !diag.lastError ? 'সফল ✓' : diag.syncOk === false || diag.lastError ? 'হয়নি ✗' : 'এখনো হয়নি'}</b>
     ${diag.lastError ? `<br>সমস্যা: <b>${esc(diag.lastError)}</b>` : ''}
     ${diag.lastStep ? `<br>কোন ধাপে আটকেছে: <b>${esc(STEP_LABEL[diag.lastStep] || diag.lastStep)}</b>` : ''}
     ${diag.lastRawError ? `<br>আসল error: <b>${esc(diag.lastRawError)}</b>` : ''}</p>
@@ -972,7 +1021,7 @@ function renderSettings(v) {
         : diag.pinnedFound === false ? 'পাওয়া যায়নি' : 'check হয়নি'),
       'তালিকা এসেছে: ' + (diag.indexVia || '—'),
       'ফাইল: ' + index.files.length + 'টা',
-      'শেষ sync: ' + (diag.syncOk === true ? 'সফল' : diag.syncOk === false ? 'হয়নি' : 'হয়নি এখনো'),
+      'শেষ sync: ' + (diag.syncOk === true && !diag.lastError ? 'সফল' : diag.syncOk === false || diag.lastError ? 'হয়নি' : 'হয়নি এখনো'),
       diag.lastError ? 'সমস্যা: ' + diag.lastError : '',
       diag.lastStep ? 'কোন ধাপে আটকেছে: ' + (STEP_LABEL[diag.lastStep] || diag.lastStep) : '',
       diag.lastRawError ? 'আসল error: ' + diag.lastRawError : ''].filter(Boolean).join('\n');
@@ -1162,14 +1211,31 @@ async function openFile(id) {
     const url = await tgFileUrl(f.fileId);
     const kind = typeOf(f.mime, f.name);
     let media = '';
+    // Preview via img/video/audio src is fine (no CORS needed). But a JS
+    // fetch or WebView anchor download of the /file/ URL is blocked, so
+    // on Android the Download button uses the native bridge (streams to
+    // Downloads/TelegramDrive/) even for small single files.
     if (kind === 'photos') media = `<img src="${url}" alt="">`;
     else if (kind === 'videos') media = `<video src="${url}" controls playsinline></video>`;
     else if (kind === 'music') media = `<audio src="${url}" controls></audio>`;
+    const bridge = nativeBridge();
+    const dlBtn = (bridge && bridge.downloadParts)
+      ? '<button class="btn" id="dlNative">⬇ Download করুন</button>'
+      : `<a class="btn" style="text-align:center;text-decoration:none" href="${url}" download="${esc(f.name)}" target="_blank" rel="noopener">⬇ Download করুন</a>
+         <p style="color:var(--muted);font-weight:600">Download চাপলে ফাইলটা নতুন page-এ খুলবে — সেখান থেকে share/save করে নিন।</p>`;
     showSheet(`<h3>${esc(f.name)}</h3>${media}
       <p style="color:var(--muted);font-weight:600">${fmtSize(f.size)} • ${esc(folderMeta(f.folderId).name)} • ${fmtDate(f.date)}</p>
-      <a class="btn" style="text-align:center;text-decoration:none" href="${url}" download="${esc(f.name)}" target="_blank" rel="noopener">⬇ Download করুন</a>
+      ${dlBtn}
       <button class="btn secondary" id="closeSheet">বন্ধ করুন</button>`);
     $('#closeSheet').onclick = hideSheet;
+    const dlNative = $('#dlNative');
+    if (dlNative) dlNative.onclick = () => {
+      mirrorCredentials();
+      bridge.downloadParts(f.name, f.mime || 'application/octet-stream',
+        JSON.stringify([{ fileId: f.fileId, size: f.size }]));
+      hideSheet();
+      toast('Download শুরু হয়েছে — ওপরে notification-এ progress দেখুন। শেষ হলে Downloads folder-এ পাবেন।', 6000);
+    };
   } catch (e) { hideSheet(); setStatus(e.message, true); }
 }
 /* Download a chunked file and reassemble its parts in order.
@@ -1208,7 +1274,14 @@ async function downloadChunked(f) {
         <p style="color:var(--muted);font-weight:700">Part ${n + 1}/${parts.length} নামছে… app-টা খোলা রাখুন।</p>
         <div class="progress"><i style="width:${Math.round(n / parts.length * 100)}%"></i></div>`);
       const url = await tgFileUrl(parts[n].fileId);
-      const res = await fetch(url);
+      let res;
+      try { res = await fetch(url); }
+      catch {
+        // Same /file/ fetch block as the index download (no CORS):
+        // say so honestly instead of blaming the internet.
+        throw new Error('Download আটকে গেছে — এই browser থেকে সরাসরি ফাইল নামানো যাচ্ছে না। ' +
+          'ফাইলটা Telegram channel থেকে download করে নিন, অথবা Android app ব্যবহার করুন।');
+      }
       if (!res.ok) throw new Error('Download হয়নি। Internet দেখে আবার চেষ্টা করুন।');
       if (writable) {
         const reader = res.body.getReader();
@@ -1595,9 +1668,13 @@ async function flushIndex() {
   const cur = uploadQueue.find(j => j.state === 'done');
   if (cur) { cur.state = 'indexing'; refreshQueueUi(); }
   try {
-    await pushIndex();
+    const res = await pushIndex();
     indexDirty = false; filesSinceIndexPush = 0;
     if (cur) cur.state = 'done';
+    if (res && res.healed) {
+      syncState = 'ok'; lastSyncAt = Date.now(); syncError = '';
+      setStatus(`✅ তালিকা ঠিক করে দেওয়া হয়েছে — এখন মোট ${index.files.length} ফাইল সব device-এ দেখা যাবে।`);
+    }
   } catch (e) {
     if (cur) cur.state = 'done';
     setStatus('ফাইল upload হয়েছে, কিন্তু তালিকা sync হয়নি: ' + e.message + ' — ⟳ sync চাপুন।', true);

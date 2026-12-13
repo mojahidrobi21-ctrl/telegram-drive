@@ -1,7 +1,7 @@
-// Telegram Drive service worker v2.3 — NETWORK-FIRST app shell so
+// Telegram Drive service worker v2.4 — NETWORK-FIRST app shell so
 // updates reach iOS home-screen apps reliably; cache is only an
 // offline fallback. Telegram API calls are never intercepted.
-const CACHE = 'telegram-drive-v2.3';
+const CACHE = 'telegram-drive-v2.4';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon.svg'];
 

@@ -153,3 +153,16 @@ Settings-এর **"Sync-এর খবর"**-এ এখন কোন ধাপে
 **Update পেতে:** iPhone-এ home screen-এর Telegram Drive খুলুন, ওপরে
 "নতুন version এসেছে" এলে tap করুন, না এলে app বন্ধ করে আবার খুলুন।
 Settings-এর About-এ **v2.3** লেখা থাকলেই নতুন version চলছে।
+
+## v2.4 — তালিকা আটকে গেলে যে device-এ ফাইল আছে সেখান থেকেই ঠিক হবে
+
+Android app-এও pin করা sync file-টা সরাসরি নামানো যায় না, তাই আগে
+Android-এ সব ফাইল থাকলেও তালিকা নতুন করে save হচ্ছিল না, আর iPhone-এ
+ফাইল আসছিল না। এখন যে device-এ ফাইলগুলো দেখা যাচ্ছে, সেই device-এ
+app খুললেই (বা upload করলেই) app নিজে থেকে তালিকা ঠিক করে দেবে —
+তারপর iPhone-এও সব ফাইল automatic চলে আসবে। পুরনো তালিকাটা backup
+হিসেবে channel-এই থেকে যাবে, delete হবে না।
+
+**Update পেতে:** Android-এ নতুন APK আগেরটার ওপরে install করে app
+খুলুন, এক মিনিট অপেক্ষা করুন। তারপর iPhone-এ Telegram Drive খুলুন।
+Settings-এর About-এ **v2.4** লেখা থাকলেই নতুন version চলছে।
